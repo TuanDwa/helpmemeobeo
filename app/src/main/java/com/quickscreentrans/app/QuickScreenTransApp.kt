@@ -1,0 +1,50 @@
+package com.quickscreentrans.app
+
+import android.app.Application
+import com.quickscreentrans.app.data.SettingsRepository
+import com.quickscreentrans.app.data.TranslationMode
+import com.quickscreentrans.app.overlay.OverlayController
+import com.quickscreentrans.app.translation.TranslationEngine
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+
+class QuickScreenTransApp : Application() {
+
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    lateinit var settingsRepository: SettingsRepository
+        private set
+
+    lateinit var translationEngine: TranslationEngine
+        private set
+
+    lateinit var overlayController: OverlayController
+        private set
+
+    override fun onCreate() {
+        super.onCreate()
+        settingsRepository = SettingsRepository(this)
+        translationEngine = TranslationEngine()
+        overlayController = OverlayController(this) { newMode ->
+            retranslateOnOverlay(newMode)
+        }
+    }
+
+    private fun retranslateOnOverlay(mode: TranslationMode) {
+        overlayController.showLoading(
+            mode = mode,
+            statusMessage = if (mode == TranslationMode.DEEP_GEMINI) {
+                "Đang dịch lại bằng Gemini 2.5 Flash..."
+            } else {
+                "Đang dịch lại bằng ML Kit Offline..."
+            }
+        )
+        appScope.launch {
+            val settings = settingsRepository.getCurrentSettings()
+            val result = translationEngine.retranslateLastCapture(mode, settings)
+            overlayController.showResult(result)
+        }
+    }
+}
