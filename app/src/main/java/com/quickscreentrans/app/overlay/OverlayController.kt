@@ -142,8 +142,8 @@ class OverlayController(
                 shape = GradientDrawable.RECTANGLE
                 setColor(Color.parseColor("#0F172A"))
                 cornerRadii = floatArrayOf(
-                    dpF(22), dpF(22),
-                    dpF(22), dpF(22),
+                    dpF(22f), dpF(22f),
+                    dpF(22f), dpF(22f),
                     0f, 0f,
                     0f, 0f
                 )
@@ -151,14 +151,14 @@ class OverlayController(
             }
             // Ngăn sự kiện chạm trong thẻ lan ra ngoài backdrop
             setOnClickListener { }
-            elevation = dpF(16)
+            elevation = dpF(16f)
         }
 
         // Thanh nắm trên cùng
         val handle = View(appContext).apply {
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dpF(4)
+                cornerRadius = dpF(4f)
                 setColor(Color.parseColor("#475569"))
             }
         }
@@ -285,7 +285,7 @@ class OverlayController(
         bodyText = TextView(appContext).apply {
             setTextColor(Color.parseColor("#F8FAFC"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setLineSpacing(dpF(3), 1.0f)
+            setLineSpacing(dpF(3f), 1.0f)
             setTextIsSelectable(true)
             text = "Đang dịch..."
         }
