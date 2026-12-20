@@ -41,5 +41,5 @@ data class AppSettings(
     val sourceLang: String = "auto",
     val targetLang: String = "vi",
     val defaultMode: TranslationMode = TranslationMode.FAST_MLKIT,
-    val captureDelayMs: Long = 450L
+    val captureDelayMs: Long = 550L
 )

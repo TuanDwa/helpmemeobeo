@@ -7,6 +7,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -18,11 +19,10 @@ import android.text.StaticLayout
 import android.text.TextPaint
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.WindowManager
-import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
@@ -35,28 +35,37 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Cách A (In-Place Overlay): Lớp phủ toàn màn hình trong suốt vẽ bản dịch tiếng Việt
- * đè trực tiếp lên đúng tọa độ boundingBox của chữ gốc, kèm 1 thanh Floating Pill siêu gọn ở trên cùng.
+ * Kiến trúc Multi-Window Overlay (Cách A v1.2.0):
+ * - Mỗi hộp chữ dịch là 1 Window riêng đúng tọa độ boundingBox:
+ *   + Chạm thường: copy bản dịch tiếng Việt
+ *   + Nhấn giữ: copy chữ Hán gốc (tiện dán tìm trên Taobao / 1688)
+ * - Vùng trống ngoài hộp chữ hoàn toàn không bị window che -> chạm & cuộn xuyên xuống app bên dưới 100%.
+ * - Thanh Floating Pill riêng trên cùng: [Nhanh] | [Sâu AI] | [Cuộn] | trạng thái | [Copy] | [✕].
  */
 class OverlayController(
     private val appContext: Context,
-    private val onSwitchMode: (TranslationMode) -> Unit
+    private val onSwitchMode: (TranslationMode) -> Unit,
+    private val onToggleAutoScroll: (Boolean) -> Unit,
+    private val onDismissed: () -> Unit
 ) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val windowManager =
         appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
-    private var rootView: View? = null
-    private var canvasOverlayView: InPlaceOverlayView? = null
+    private var pillRoot: View? = null
+    private val boxViews = mutableListOf<View>()
+
     private var btnFast: TextView? = null
     private var btnDeep: TextView? = null
+    private var btnAutoScroll: TextView? = null
     private var statusBadge: TextView? = null
     private var loadingSpinner: ProgressBar? = null
     private var copyBtn: TextView? = null
     private var errorBanner: TextView? = null
 
     private var currentMode: TranslationMode = TranslationMode.FAST_MLKIT
+    private var autoScrollEnabled: Boolean = false
     private var lastTranslatedText: String = ""
 
     fun showLoading(mode: TranslationMode, statusMessage: String = "Đang dịch...") {
@@ -71,8 +80,10 @@ class OverlayController(
             }
 
             currentMode = mode
-            ensureOverlayAttached()
+            ensurePillAttached()
+            pillRoot?.visibility = View.VISIBLE
             updateModeToggleVisuals(mode)
+            updateAutoScrollVisuals(autoScrollEnabled)
             loadingSpinner?.visibility = View.VISIBLE
             statusBadge?.text = if (mode == TranslationMode.DEEP_GEMINI) "AI..." else "Dịch..."
             errorBanner?.visibility = View.GONE
@@ -84,15 +95,15 @@ class OverlayController(
 
     fun showResult(result: TranslationResult) {
         mainHandler.post {
-            if (rootView == null) {
-                if (!Settings.canDrawOverlays(appContext)) return@post
-                ensureOverlayAttached()
-            }
+            if (!Settings.canDrawOverlays(appContext)) return@post
+            ensurePillAttached()
+            pillRoot?.visibility = View.VISIBLE
 
             currentMode = result.mode
             lastTranslatedText = if (result.isError) "" else result.translatedText
 
             updateModeToggleVisuals(result.mode)
+            updateAutoScrollVisuals(autoScrollEnabled)
             loadingSpinner?.visibility = View.GONE
 
             val srcName = SupportedLanguages.displayName(result.detectedSourceLang)
@@ -107,15 +118,15 @@ class OverlayController(
             if (result.isError) {
                 errorBanner?.text = result.translatedText
                 errorBanner?.visibility = View.VISIBLE
+                removeBoxViewsInternal()
             } else {
                 errorBanner?.visibility = View.GONE
+                attachBoxViewsInternal(
+                    blocks = result.blocks,
+                    srcWidth = result.sourceWidth,
+                    srcHeight = result.sourceHeight
+                )
             }
-
-            canvasOverlayView?.setBlocks(
-                blocks = if (result.isError) emptyList() else result.blocks,
-                srcWidth = result.sourceWidth,
-                srcHeight = result.sourceHeight
-            )
 
             val canCopy = lastTranslatedText.isNotBlank()
             copyBtn?.isEnabled = canCopy
@@ -123,48 +134,76 @@ class OverlayController(
         }
     }
 
+    fun clearBoxesOnly() {
+        mainHandler.post {
+            removeBoxViewsInternal()
+        }
+    }
+
+    fun setPillVisible(visible: Boolean) {
+        mainHandler.post {
+            pillRoot?.visibility = if (visible) View.VISIBLE else View.INVISIBLE
+        }
+    }
+
+    fun setAutoScrollState(enabled: Boolean) {
+        mainHandler.post {
+            autoScrollEnabled = enabled
+            updateAutoScrollVisuals(enabled)
+        }
+    }
+
     fun dismiss() {
         mainHandler.post {
-            val view = rootView ?: return@post
-            runCatching {
-                windowManager.removeViewImmediate(view)
-            }.onFailure {
-                runCatching { windowManager.removeView(view) }
+            removeBoxViewsInternal()
+            val pill = pillRoot
+            if (pill != null) {
+                safeRemoveView(pill)
+                pillRoot = null
             }
-            rootView = null
-            canvasOverlayView = null
             btnFast = null
             btnDeep = null
+            btnAutoScroll = null
             statusBadge = null
             loadingSpinner = null
             copyBtn = null
             errorBanner = null
+            autoScrollEnabled = false
+            onDismissed()
         }
     }
 
-    fun isShowing(): Boolean = rootView != null
+    fun isShowing(): Boolean = pillRoot != null
 
-    private fun ensureOverlayAttached() {
-        if (rootView != null) return
+    fun getStatusBarHeightPx(): Int {
+        return runCatching {
+            val insets = windowManager.currentWindowMetrics.windowInsets
+                .getInsetsIgnoringVisibility(WindowInsets.Type.statusBars())
+            if (insets.top > 0) insets.top else fallbackStatusBarHeightPx()
+        }.getOrElse { fallbackStatusBarHeightPx() }
+    }
 
-        val container = FrameLayout(appContext).apply {
-            setBackgroundColor(Color.TRANSPARENT)
-        }
-
-        // 1. Lớp vẽ đè toàn màn hình (chạm vùng trống ngoài hộp chữ sẽ đóng ngay)
-        val overlayView = InPlaceOverlayView(appContext) {
-            dismiss()
-        }
-        canvasOverlayView = overlayView
-        container.addView(
-            overlayView,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
+    fun getPillExclusionRect(): Rect? {
+        val pill = pillRoot ?: return null
+        if (pill.width > 0 && pill.height > 0) {
+            val loc = IntArray(2)
+            pill.getLocationOnScreen(loc)
+            val pad = dp(6)
+            return Rect(
+                max(0, loc[0] - pad),
+                max(0, loc[1] - pad),
+                loc[0] + pill.width + pad,
+                loc[1] + pill.height + pad
             )
-        )
+        }
+        val bounds = windowManager.currentWindowMetrics.bounds
+        val top = getStatusBarHeightPx()
+        return Rect(0, top, bounds.width(), top + dp(62))
+    }
 
-        // 2. Thanh điều khiển nổi siêu gọn (Floating Pill) + banner lỗi nếu có
+    private fun ensurePillAttached() {
+        if (pillRoot != null) return
+
         val topColumn = LinearLayout(appContext).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -173,15 +212,14 @@ class OverlayController(
         val pill = LinearLayout(appContext).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(6), dp(5), dp(6), dp(5))
+            setPadding(dp(5), dp(4), dp(5), dp(4))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dpF(26f)
-                setColor(Color.parseColor("#E60F172A"))
-                setStroke(dp(1), Color.parseColor("#5538BDF8"))
+                setColor(Color.parseColor("#EB0F172A"))
+                setStroke(dp(1), Color.parseColor("#6638BDF8"))
             }
             elevation = dpF(12f)
-            setOnClickListener { }
         }
 
         btnFast = createPillTab("Nhanh") {
@@ -198,6 +236,17 @@ class OverlayController(
                 onSwitchMode(TranslationMode.DEEP_GEMINI)
             }
         }
+        btnAutoScroll = createPillTab("Cuộn") {
+            autoScrollEnabled = !autoScrollEnabled
+            updateAutoScrollVisuals(autoScrollEnabled)
+            onToggleAutoScroll(autoScrollEnabled)
+            val msg = if (autoScrollEnabled) {
+                "Đã BẬT tự dịch khi cuộn"
+            } else {
+                "Đã TẮT tự dịch khi cuộn"
+            }
+            Toast.makeText(appContext, msg, Toast.LENGTH_SHORT).show()
+        }
 
         loadingSpinner = ProgressBar(appContext, null, android.R.attr.progressBarStyleSmall).apply {
             isIndeterminate = true
@@ -207,24 +256,21 @@ class OverlayController(
         statusBadge = TextView(appContext).apply {
             text = "Dịch..."
             setTextColor(Color.parseColor("#CBD5E1"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-            setPadding(dp(6), 0, dp(6), 0)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+            setPadding(dp(4), 0, dp(4), 0)
         }
 
         copyBtn = TextView(appContext).apply {
             text = "Copy"
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#04101E"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            background = roundedBg("#22D3EE", 18f)
+            setPadding(dp(8), dp(5), dp(8), dp(5))
+            background = roundedBg("#22D3EE", 16f)
             setOnClickListener {
                 if (lastTranslatedText.isNotBlank()) {
-                    val cm =
-                        appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                    cm.setPrimaryClip(ClipData.newPlainText("QuickScreenTrans", lastTranslatedText))
-                    Toast.makeText(appContext, "Đã copy toàn bộ bản dịch", Toast.LENGTH_SHORT).show()
+                    copyToClipboard("QuickScreenTrans", lastTranslatedText, "Đã copy toàn bộ bản dịch")
                 }
             }
         }
@@ -233,19 +279,23 @@ class OverlayController(
             text = "✕"
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#F8FAFC"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dp(9), dp(5), dp(9), dp(5))
-            background = roundedBg("#334155", 18f)
+            setPadding(dp(8), dp(4), dp(8), dp(4))
+            background = roundedBg("#334155", 16f)
             setOnClickListener { dismiss() }
         }
 
-        pill.addView(btnFast, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(3) })
-        pill.addView(btnDeep, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) })
-        pill.addView(loadingSpinner, LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(2) })
-        pill.addView(statusBadge, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        pill.addView(copyBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(5) })
-        pill.addView(closeBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        pill.addView(btnFast, wrapMarginEnd(2))
+        pill.addView(btnDeep, wrapMarginEnd(2))
+        pill.addView(btnAutoScroll, wrapMarginEnd(4))
+        pill.addView(
+            loadingSpinner,
+            LinearLayout.LayoutParams(dp(14), dp(14)).apply { marginEnd = dp(2) }
+        )
+        pill.addView(statusBadge, wrapMarginEnd(3))
+        pill.addView(copyBtn, wrapMarginEnd(4))
+        pill.addView(closeBtn, wrapMarginEnd(0))
 
         topColumn.addView(
             pill,
@@ -258,15 +308,14 @@ class OverlayController(
         errorBanner = TextView(appContext).apply {
             visibility = View.GONE
             setTextColor(Color.parseColor("#FFE4E6"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(dp(12), dp(8), dp(12), dp(8))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(dp(12), dp(7), dp(12), dp(7))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dpF(12f)
-                setColor(Color.parseColor("#E64C1D24"))
+                setColor(Color.parseColor("#EB4C1D24"))
                 setStroke(dp(1), Color.parseColor("#FB7185"))
             }
-            setOnClickListener { }
         }
         topColumn.addView(
             errorBanner,
@@ -274,45 +323,170 @@ class OverlayController(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
-                topMargin = dp(8)
-                marginStart = dp(18)
-                marginEnd = dp(18)
+                topMargin = dp(6)
+                marginStart = dp(16)
+                marginEnd = dp(16)
             }
         )
 
-        container.addView(
-            topColumn,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            ).apply {
-                topMargin = dp(44)
-            }
+        val params = baseOverlayLayoutParams(
+            width = WindowManager.LayoutParams.WRAP_CONTENT,
+            height = WindowManager.LayoutParams.WRAP_CONTENT,
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL,
+            x = 0,
+            y = getStatusBarHeightPx() + dp(6)
         )
 
-        val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
-            WindowManager.LayoutParams.MATCH_PARENT,
+        runCatching {
+            windowManager.addView(topColumn, params)
+            pillRoot = topColumn
+        }.onFailure { err ->
+            Toast.makeText(
+                appContext,
+                "Không thể hiển thị thanh nổi: ${err.localizedMessage}",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    private fun attachBoxViewsInternal(
+        blocks: List<TranslatedBlock>,
+        srcWidth: Int,
+        srcHeight: Int
+    ) {
+        removeBoxViewsInternal()
+        if (blocks.isEmpty()) return
+
+        val bounds = windowManager.currentWindowMetrics.bounds
+        val screenW = bounds.width()
+        val screenH = bounds.height()
+        if (screenW <= 0 || screenH <= 0) return
+
+        val scaleX = if (srcWidth > 0) screenW.toFloat() / srcWidth.toFloat() else 1f
+        val scaleY = if (srcHeight > 0) screenH.toFloat() / srcHeight.toFloat() else 1f
+        val statusTop = getStatusBarHeightPx()
+        val margin = dpF(2f)
+        val boxPadH = dpF(4f)
+        val boxPadV = dpF(2f)
+        val minBoxW = dpF(28f)
+        val minBoxH = dpF(18f)
+
+        for (block in blocks) {
+            val text = block.translatedText.trim()
+            if (text.isEmpty()) continue
+
+            var left = block.boundingBox.left * scaleX - boxPadH
+            var top = block.boundingBox.top * scaleY - boxPadV
+            var right = block.boundingBox.right * scaleX + boxPadH
+            var bottom = block.boundingBox.bottom * scaleY + boxPadV
+
+            if (right - left < minBoxW) {
+                val cx = (left + right) * 0.5f
+                left = cx - minBoxW * 0.5f
+                right = cx + minBoxW * 0.5f
+            }
+            if (bottom - top < minBoxH) {
+                val cy = (top + bottom) * 0.5f
+                top = cy - minBoxH * 0.5f
+                bottom = cy + minBoxH * 0.5f
+            }
+
+            val minTop = statusTop + margin
+            left = left.coerceIn(margin, max(margin, screenW - margin - minBoxW))
+            top = top.coerceIn(minTop, max(minTop, screenH - margin - minBoxH))
+            right = right.coerceIn(left + minBoxW, screenW - margin)
+            bottom = bottom.coerceIn(top + minBoxH, screenH - margin)
+
+            val boxW = max(minBoxW.toInt(), (right - left).toInt())
+            val innerW = max(1, (boxW - boxPadH * 1.4f).toInt())
+            val initialInnerH = max(1f, (bottom - top) - boxPadV * 1.2f)
+
+            val boxView = AutoFitBoxView(
+                context = appContext,
+                text = text,
+                isDarkBackground = block.isDarkBackground,
+                innerWidth = innerW,
+                targetInnerHeight = initialInnerH,
+                padH = boxPadH,
+                padV = boxPadV
+            )
+
+            val finalH = min(
+                (screenH - margin - top).toInt().coerceAtLeast(minBoxH.toInt()),
+                max((bottom - top).toInt(), boxView.requiredHeightPx)
+            )
+
+            boxView.isClickable = true
+            boxView.isLongClickable = true
+            boxView.setOnClickListener {
+                copyToClipboard(
+                    label = "QuickScreenTrans-VI",
+                    content = block.translatedText,
+                    toastMsg = "Đã copy: ${previewSnippet(block.translatedText)}"
+                )
+            }
+            boxView.setOnLongClickListener {
+                val original = block.originalText.ifBlank { block.translatedText }
+                copyToClipboard(
+                    label = "QuickScreenTrans-SRC",
+                    content = original,
+                    toastMsg = "Đã copy gốc: ${previewSnippet(original)}"
+                )
+                true
+            }
+
+            val params = baseOverlayLayoutParams(
+                width = boxW,
+                height = finalH,
+                gravity = Gravity.TOP or Gravity.START,
+                x = left.toInt(),
+                y = top.toInt()
+            )
+
+            runCatching {
+                windowManager.addView(boxView, params)
+                boxViews.add(boxView)
+            }
+        }
+    }
+
+    private fun removeBoxViewsInternal() {
+        for (v in boxViews) {
+            safeRemoveView(v)
+        }
+        boxViews.clear()
+    }
+
+    private fun safeRemoveView(view: View) {
+        runCatching {
+            windowManager.removeViewImmediate(view)
+        }.onFailure {
+            runCatching { windowManager.removeView(view) }
+        }
+    }
+
+    private fun baseOverlayLayoutParams(
+        width: Int,
+        height: Int,
+        gravity: Int,
+        x: Int,
+        y: Int
+    ): WindowManager.LayoutParams {
+        return WindowManager.LayoutParams(
+            width,
+            height,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
                 WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
+            this.gravity = gravity
+            this.x = x
+            this.y = y
             layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-        }
-
-        runCatching {
-            windowManager.addView(container, params)
-            rootView = container
-        }.onFailure { err ->
-            Toast.makeText(
-                appContext,
-                "Không thể hiển thị lớp phủ dịch: ${err.localizedMessage}",
-                Toast.LENGTH_SHORT
-            ).show()
         }
     }
 
@@ -320,9 +494,9 @@ class OverlayController(
         return TextView(appContext).apply {
             text = label
             gravity = Gravity.CENTER
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setPadding(dp(8), dp(5), dp(8), dp(5))
             setOnClickListener { onClick() }
         }
     }
@@ -331,12 +505,35 @@ class OverlayController(
         val fastSelected = activeMode == TranslationMode.FAST_MLKIT
         btnFast?.apply {
             setTextColor(if (fastSelected) Color.parseColor("#04101E") else Color.parseColor("#94A3B8"))
-            background = if (fastSelected) roundedBg("#38BDF8", 18f) else null
+            background = if (fastSelected) roundedBg("#38BDF8", 16f) else null
         }
         btnDeep?.apply {
             setTextColor(if (!fastSelected) Color.parseColor("#04101E") else Color.parseColor("#94A3B8"))
-            background = if (!fastSelected) roundedBg("#FBBF24", 18f) else null
+            background = if (!fastSelected) roundedBg("#FBBF24", 16f) else null
         }
+    }
+
+    private fun updateAutoScrollVisuals(enabled: Boolean) {
+        btnAutoScroll?.apply {
+            setTextColor(if (enabled) Color.parseColor("#04101E") else Color.parseColor("#94A3B8"))
+            background = if (enabled) roundedBg("#34D399", 16f) else null
+        }
+    }
+
+    private fun copyToClipboard(label: String, content: String, toastMsg: String) {
+        val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+        cm.setPrimaryClip(ClipData.newPlainText(label, content))
+        Toast.makeText(appContext, toastMsg, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun previewSnippet(text: String): String {
+        val single = text.replace("\n", " ").trim()
+        return if (single.length > 36) "${single.take(36)}…" else single
+    }
+
+    private fun fallbackStatusBarHeightPx(): Int {
+        val resId = appContext.resources.getIdentifier("status_bar_height", "dimen", "android")
+        return if (resId > 0) appContext.resources.getDimensionPixelSize(resId) else dp(28)
     }
 
     private fun roundedBg(hexColor: String, radiusDp: Float): GradientDrawable {
@@ -346,6 +543,14 @@ class OverlayController(
             setColor(Color.parseColor(hexColor))
         }
     }
+
+    private fun wrapMarginEnd(endDp: Int): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply {
+            if (endDp > 0) marginEnd = dp(endDp)
+        }
 
     private fun dp(value: Int): Int =
         TypedValue.applyDimension(
@@ -363,145 +568,72 @@ class OverlayController(
 }
 
 /**
- * Custom View vẽ từng hộp bản dịch đè đúng vị trí chữ gốc kèm auto-fit text size.
+ * View đại diện cho đúng 1 hộp bản dịch trên màn hình (tự co giãn cỡ chữ bằng StaticLayout).
  */
-private class InPlaceOverlayView(
+private class AutoFitBoxView(
     context: Context,
-    private val onTapOutside: () -> Unit
+    text: String,
+    isDarkBackground: Boolean,
+    innerWidth: Int,
+    targetInnerHeight: Float,
+    private val padH: Float,
+    private val padV: Float
 ) : View(context) {
 
-    private val darkBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#DC0F172A") // Đen mờ ~86%
+    private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = if (isDarkBackground) Color.parseColor("#DC0F172A") else Color.parseColor("#E6FFFFFF")
         style = Paint.Style.FILL
     }
-    private val lightBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#E6FFFFFF") // Trắng mờ ~90%
-        style = Paint.Style.FILL
-    }
-    private val darkBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#5538BDF8")
-        style = Paint.Style.STROKE
-        strokeWidth = dpF(1f)
-    }
-    private val lightBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#440F172A")
+    private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = if (isDarkBackground) Color.parseColor("#6638BDF8") else Color.parseColor("#440F172A")
         style = Paint.Style.STROKE
         strokeWidth = dpF(1f)
     }
     private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = if (isDarkBackground) Color.parseColor("#F8FAFC") else Color.parseColor("#0F172A")
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
     }
 
-    private var blocks: List<TranslatedBlock> = emptyList()
-    private var sourceWidth: Int = 0
-    private var sourceHeight: Int = 0
-    private val renderedRects = mutableListOf<RectF>()
-
-    private val boxPadH = dpF(4f)
-    private val boxPadV = dpF(2.5f)
     private val cornerRadius = dpF(6f)
     private val minTextSizePx = spF(8.5f)
-    private val maxTextSizePx = spF(18f)
+    private val maxTextSizePx = spF(17f)
+    private val rectF = RectF()
+    private val layout: StaticLayout
 
-    fun setBlocks(blocks: List<TranslatedBlock>, srcWidth: Int, srcHeight: Int) {
-        this.blocks = blocks
-        this.sourceWidth = srcWidth
-        this.sourceHeight = srcHeight
-        invalidate()
-    }
+    val requiredHeightPx: Int
 
-    override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (event.action == MotionEvent.ACTION_UP) {
-            val hitBox = renderedRects.any { it.contains(event.x, event.y) }
-            if (!hitBox) {
-                onTapOutside()
-                return true
-            }
-        }
-        return true
+    init {
+        layout = buildAutoFitLayout(text, innerWidth, targetInnerHeight)
+        requiredHeightPx = (layout.height + padV * 2f).toInt().coerceAtLeast(18)
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        renderedRects.clear()
-        if (blocks.isEmpty() || width <= 0 || height <= 0) return
+        if (width <= 0 || height <= 0) return
 
-        val scaleX = if (sourceWidth > 0) width.toFloat() / sourceWidth.toFloat() else 1f
-        val scaleY = if (sourceHeight > 0) height.toFloat() / sourceHeight.toFloat() else 1f
-        val screenMargin = dpF(3f)
+        val strokeHalf = borderPaint.strokeWidth * 0.5f
+        rectF.set(strokeHalf, strokeHalf, width - strokeHalf, height - strokeHalf)
+        canvas.drawRoundRect(rectF, cornerRadius, cornerRadius, bgPaint)
+        canvas.drawRoundRect(rectF, cornerRadius, cornerRadius, borderPaint)
 
-        for (block in blocks) {
-            val text = block.translatedText.trim()
-            if (text.isEmpty()) continue
-
-            val rawLeft = block.boundingBox.left * scaleX
-            val rawTop = block.boundingBox.top * scaleY
-            val rawRight = block.boundingBox.right * scaleX
-            val rawBottom = block.boundingBox.bottom * scaleY
-
-            var left = rawLeft - boxPadH
-            var top = rawTop - boxPadV
-            var right = rawRight + boxPadH
-            var bottom = rawBottom + boxPadV
-
-            // Mở rộng tối thiểu để chữ tiếng Việt dễ đọc khi chữ Trung quá ngắn
-            val minBoxW = dpF(28f)
-            val minBoxH = dpF(18f)
-            if (right - left < minBoxW) {
-                val centerX = (left + right) * 0.5f
-                left = centerX - minBoxW * 0.5f
-                right = centerX + minBoxW * 0.5f
-            }
-            if (bottom - top < minBoxH) {
-                val centerY = (top + bottom) * 0.5f
-                top = centerY - minBoxH * 0.5f
-                bottom = centerY + minBoxH * 0.5f
-            }
-
-            left = left.coerceIn(screenMargin, max(screenMargin, width - screenMargin - minBoxW))
-            top = top.coerceIn(screenMargin, max(screenMargin, height - screenMargin - minBoxH))
-            right = right.coerceIn(left + minBoxW, width - screenMargin)
-            bottom = bottom.coerceIn(top + minBoxH, height - screenMargin)
-
-            val boxRect = RectF(left, top, right, bottom)
-            val innerW = max(1, (boxRect.width() - boxPadH * 1.4f).toInt())
-            val innerH = max(1f, boxRect.height() - boxPadV * 1.2f)
-
-            val useDark = block.isDarkBackground
-            val bgPaint = if (useDark) darkBgPaint else lightBgPaint
-            val borderPaint = if (useDark) darkBorderPaint else lightBorderPaint
-            textPaint.color = if (useDark) Color.parseColor("#F8FAFC") else Color.parseColor("#0F172A")
-
-            val fittedLayout = buildAutoFitLayout(text, innerW, innerH)
-            val neededBottom = top + max(boxRect.height(), fittedLayout.height + boxPadV * 2f)
-            if (neededBottom > boxRect.bottom && neededBottom <= height - screenMargin) {
-                boxRect.bottom = min(height - screenMargin, neededBottom)
-            }
-
-            canvas.drawRoundRect(boxRect, cornerRadius, cornerRadius, bgPaint)
-            canvas.drawRoundRect(boxRect, cornerRadius, cornerRadius, borderPaint)
-            renderedRects.add(boxRect)
-
-            canvas.save()
-            canvas.clipRect(boxRect)
-            val drawX = boxRect.left + boxPadH * 0.7f
-            val drawY = boxRect.top + max(boxPadV * 0.5f, (boxRect.height() - fittedLayout.height) * 0.5f)
-            canvas.translate(drawX, drawY)
-            fittedLayout.draw(canvas)
-            canvas.restore()
-        }
+        canvas.save()
+        canvas.clipRect(rectF)
+        val drawX = padH * 0.7f
+        val drawY = max(padV * 0.5f, (height - layout.height) * 0.5f)
+        canvas.translate(drawX, drawY)
+        layout.draw(canvas)
+        canvas.restore()
     }
 
     private fun buildAutoFitLayout(text: String, innerWidth: Int, innerHeight: Float): StaticLayout {
         val initialSize = min(maxTextSizePx, max(minTextSizePx, innerHeight * 0.72f))
         var size = initialSize
-        var bestLayout = createStaticLayout(text, innerWidth, size)
-
-        while (size > minTextSizePx && bestLayout.height > innerHeight) {
+        var best = createStaticLayout(text, innerWidth, size)
+        while (size > minTextSizePx && best.height > innerHeight) {
             size = max(minTextSizePx, size - dpF(1f))
-            bestLayout = createStaticLayout(text, innerWidth, size)
+            best = createStaticLayout(text, innerWidth, size)
         }
-        return bestLayout
+        return best
     }
 
     private fun createStaticLayout(text: String, innerWidth: Int, textSizePx: Float): StaticLayout {

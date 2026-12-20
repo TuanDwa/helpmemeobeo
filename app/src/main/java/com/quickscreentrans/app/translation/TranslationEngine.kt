@@ -1,6 +1,7 @@
 package com.quickscreentrans.app.translation
 
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.os.SystemClock
 import com.quickscreentrans.app.data.AppSettings
 import com.quickscreentrans.app.data.TranslationMode
@@ -17,14 +18,25 @@ class TranslationEngine(
     @Volatile
     private var lastSession: CaptureSession? = null
 
-    suspend fun translateNewCapture(bitmap: Bitmap, settings: AppSettings): TranslationResult {
+    suspend fun translateNewCapture(
+        bitmap: Bitmap,
+        settings: AppSettings,
+        excludeTopPx: Int = 0,
+        excludeRect: Rect? = null,
+        forceMode: TranslationMode? = null
+    ): TranslationResult {
         val session = CaptureSession(
             bitmap = bitmap,
             sourceWidth = bitmap.width,
             sourceHeight = bitmap.height
         )
         replaceSession(session)
-        return executeTranslation(settings.defaultMode, settings)
+        return executeTranslation(
+            mode = forceMode ?: settings.defaultMode,
+            settings = settings,
+            excludeTopPx = excludeTopPx,
+            excludeRect = excludeRect
+        )
     }
 
     suspend fun retranslateLastCapture(
@@ -42,7 +54,7 @@ class TranslationEngine(
                 isError = true
             )
         }
-        return executeTranslation(mode, settings)
+        return executeTranslation(mode = mode, settings = settings)
     }
 
     suspend fun checkOfflineModels(): OfflineModelStatus = mlKitProvider.checkDownloadedModels()
@@ -52,7 +64,9 @@ class TranslationEngine(
 
     private suspend fun executeTranslation(
         mode: TranslationMode,
-        settings: AppSettings
+        settings: AppSettings,
+        excludeTopPx: Int = 0,
+        excludeRect: Rect? = null
     ): TranslationResult {
         val session = lastSession ?: return TranslationResult(
             mode = mode,
@@ -66,15 +80,34 @@ class TranslationEngine(
 
         val startMs = SystemClock.elapsedRealtime()
 
-        // Luôn trích xuất tọa độ OCR một lần cho cả 2 chế độ để vẽ khung đè chính xác
+        // Luôn trích xuất tọa độ OCR một lần cho cả 2 chế độ và báo lỗi rõ nếu OCR gặp sự cố
         if (session.ocrBlocks.isEmpty() && session.bitmap != null && !session.bitmap.isRecycled) {
-            runCatching {
-                val blocks = mlKitProvider.extractBlocks(session.bitmap)
+            val ocrAttempt = runCatching {
+                val blocks = mlKitProvider.extractBlocks(
+                    bitmap = session.bitmap,
+                    excludeTopPx = excludeTopPx,
+                    excludeRect = excludeRect
+                )
                 session.ocrBlocks = blocks
                 session.ocrText = blocks.joinToString("\n") { it.text }
                 if (session.ocrText.isNotBlank()) {
                     session.detectedSourceLang =
                         mlKitProvider.detectLanguage(session.ocrText, settings.sourceLang)
+                }
+            }
+            ocrAttempt.onFailure { err ->
+                if (mode == TranslationMode.FAST_MLKIT) {
+                    return TranslationResult(
+                        mode = mode,
+                        detectedSourceLang = settings.sourceLang,
+                        targetLang = settings.targetLang,
+                        translatedText = "Lỗi OCR ML Kit: ${err.localizedMessage ?: "Không thể nhận diện chữ."}",
+                        originalText = "",
+                        elapsedMs = SystemClock.elapsedRealtime() - startMs,
+                        isError = true,
+                        sourceWidth = session.sourceWidth,
+                        sourceHeight = session.sourceHeight
+                    )
                 }
             }
         }
@@ -86,7 +119,7 @@ class TranslationEngine(
                         mode = mode,
                         detectedSourceLang = settings.sourceLang,
                         targetLang = settings.targetLang,
-                        translatedText = "Không phát hiện chữ rõ ràng. Thử bấm [Sâu AI] để dịch chữ trên ảnh/banner.",
+                        translatedText = "Không phát hiện chữ rõ ràng trên màn hình. Thử tăng độ trễ chụp hoặc bấm [Sâu AI].",
                         originalText = "",
                         elapsedMs = SystemClock.elapsedRealtime() - startMs,
                         isError = true,
@@ -95,23 +128,23 @@ class TranslationEngine(
                     )
                 }
 
-                val detected = if (session.detectedSourceLang.isBlank() || session.detectedSourceLang == "auto") {
-                    mlKitProvider.detectLanguage(session.ocrText, settings.sourceLang)
+                // Nếu nguồn là "auto", chuyển "auto" xuống provider để tự nhận diện theo từng block (Trung / Anh / số)
+                val sourceForBlocks = if (settings.sourceLang == "auto") {
+                    "auto"
                 } else {
-                    session.detectedSourceLang
+                    session.detectedSourceLang.ifBlank { settings.sourceLang }
                 }
-                session.detectedSourceLang = detected
 
                 val translatedBlocks = mlKitProvider.translateBlocks(
                     blocks = session.ocrBlocks,
-                    sourceLang = detected,
+                    sourceLang = sourceForBlocks,
                     targetLang = settings.targetLang
                 )
                 val joined = translatedBlocks.joinToString("\n") { it.translatedText }
 
                 TranslationResult(
                     mode = mode,
-                    detectedSourceLang = detected,
+                    detectedSourceLang = session.detectedSourceLang.ifBlank { settings.sourceLang },
                     targetLang = settings.targetLang,
                     translatedText = joined,
                     originalText = session.ocrText,

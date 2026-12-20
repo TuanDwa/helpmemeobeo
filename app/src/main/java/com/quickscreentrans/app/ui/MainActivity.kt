@@ -320,11 +320,11 @@ private fun MainScreen(app: QuickScreenTransApp) {
                 Slider(
                     value = settings.captureDelayMs.toFloat(),
                     onValueChange = { value ->
-                        val snapped = ((value / 50f).roundToLong() * 50L).coerceIn(250L, 800L)
+                        val snapped = ((value / 50f).roundToLong() * 50L).coerceIn(300L, 1000L)
                         scope.launch { app.settingsRepository.updateCaptureDelayMs(snapped) }
                     },
-                    valueRange = 250f..800f,
-                    steps = 10
+                    valueRange = 300f..1000f,
+                    steps = 13
                 )
             }
 

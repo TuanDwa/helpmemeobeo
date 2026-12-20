@@ -35,7 +35,7 @@ class SettingsRepository(private val context: Context) {
             sourceLang = prefs[Keys.SOURCE_LANG] ?: "auto",
             targetLang = prefs[Keys.TARGET_LANG] ?: "vi",
             defaultMode = mode,
-            captureDelayMs = (prefs[Keys.CAPTURE_DELAY_MS] ?: 450L).coerceIn(250L, 800L)
+            captureDelayMs = (prefs[Keys.CAPTURE_DELAY_MS] ?: 550L).coerceIn(300L, 1000L)
         )
     }
 
@@ -59,7 +59,7 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun updateCaptureDelayMs(delayMs: Long) {
         context.settingsDataStore.edit {
-            it[Keys.CAPTURE_DELAY_MS] = delayMs.coerceIn(250L, 800L)
+            it[Keys.CAPTURE_DELAY_MS] = delayMs.coerceIn(300L, 1000L)
         }
     }
 }

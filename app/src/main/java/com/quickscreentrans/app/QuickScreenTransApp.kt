@@ -14,6 +14,10 @@ class QuickScreenTransApp : Application() {
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
+    @Volatile
+    var isAutoScrollEnabled: Boolean = false
+        private set
+
     lateinit var settingsRepository: SettingsRepository
         private set
 
@@ -27,9 +31,18 @@ class QuickScreenTransApp : Application() {
         super.onCreate()
         settingsRepository = SettingsRepository(this)
         translationEngine = TranslationEngine()
-        overlayController = OverlayController(this) { newMode ->
-            retranslateOnOverlay(newMode)
-        }
+        overlayController = OverlayController(
+            appContext = this,
+            onSwitchMode = { newMode ->
+                retranslateOnOverlay(newMode)
+            },
+            onToggleAutoScroll = { enabled ->
+                isAutoScrollEnabled = enabled
+            },
+            onDismissed = {
+                isAutoScrollEnabled = false
+            }
+        )
     }
 
     private fun retranslateOnOverlay(mode: TranslationMode) {
