@@ -18,9 +18,41 @@ android {
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    val fixedKeystorePath = System.getenv("KEYSTORE_FILE")
+    val fixedKeystorePassword = System.getenv("KEYSTORE_PASSWORD")
+    val fixedKeyAlias = System.getenv("KEY_ALIAS")
+    val fixedKeyPassword = System.getenv("KEY_PASSWORD")
+    val hasFixedKeystore =
+        !fixedKeystorePath.isNullOrBlank() &&
+            !fixedKeystorePassword.isNullOrBlank() &&
+            !fixedKeyAlias.isNullOrBlank() &&
+            !fixedKeyPassword.isNullOrBlank() &&
+            file(fixedKeystorePath).exists()
+
+    signingConfigs {
+        if (hasFixedKeystore) {
+            create("fixedDebug") {
+                storeFile = file(fixedKeystorePath!!)
+                storePassword = fixedKeystorePassword
+                keyAlias = fixedKeyAlias
+                keyPassword = fixedKeyPassword
+                enableV1Signing = true
+                enableV2Signing = true
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            if (hasFixedKeystore) {
+                signingConfig = signingConfigs.getByName("fixedDebug")
+            }
+        }
         release {
             isMinifyEnabled = false
+            if (hasFixedKeystore) {
+                signingConfig = signingConfigs.getByName("fixedDebug")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
