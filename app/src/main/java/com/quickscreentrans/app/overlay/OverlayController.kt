@@ -35,17 +35,17 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Kiến trúc Multi-Window Overlay (Cách A v1.2.0):
- * - Mỗi hộp chữ dịch là 1 Window riêng đúng tọa độ boundingBox:
- *   + Chạm thường: copy bản dịch tiếng Việt
- *   + Nhấn giữ: copy chữ Hán gốc (tiện dán tìm trên Taobao / 1688)
- * - Vùng trống ngoài hộp chữ hoàn toàn không bị window che -> chạm & cuộn xuyên xuống app bên dưới 100%.
- * - Thanh Floating Pill riêng trên cùng: [Nhanh] | [Sâu AI] | [Cuộn] | trạng thái | [Copy] | [✕].
+ * Kiến trúc Multi-Window Overlay (Cách A v1.3.0):
+ * - Thanh Floating Pill 1 hàng gọn sắc nét, KHÔNG bao giờ xuống dòng: [Nhanh] | [AI] | [Cuộn] | [Dừng] | [Copy] | [✕]
+ * - Luôn giữ thanh Floating Pill ở lớp Z-order trên cùng và loại trừ nghiêm ngặt vùng StatusBar + Pill.
+ * - Mỗi hộp chữ dịch là 1 Window riêng hỗ trợ Tap-to-Copy (tiếng Việt) & Long-Press (chữ Hán gốc).
+ * - Vùng trống ngoài hộp chữ hoàn toàn không bị window che -> chạm & cuộn xuyên xuống app 100%.
  */
 class OverlayController(
     private val appContext: Context,
     private val onSwitchMode: (TranslationMode) -> Unit,
     private val onToggleAutoScroll: (Boolean) -> Unit,
+    private val onStopPause: () -> Unit,
     private val onDismissed: () -> Unit
 ) {
 
@@ -54,14 +54,17 @@ class OverlayController(
         appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
     private var pillRoot: View? = null
+    private var pillLayoutParams: WindowManager.LayoutParams? = null
     private val boxViews = mutableListOf<View>()
 
     private var btnFast: TextView? = null
     private var btnDeep: TextView? = null
     private var btnAutoScroll: TextView? = null
+    private var btnStop: TextView? = null
+    private var copyBtn: TextView? = null
+    private var subPillRow: LinearLayout? = null
     private var statusBadge: TextView? = null
     private var loadingSpinner: ProgressBar? = null
-    private var copyBtn: TextView? = null
     private var errorBanner: TextView? = null
 
     private var currentMode: TranslationMode = TranslationMode.FAST_MLKIT
@@ -84,12 +87,14 @@ class OverlayController(
             pillRoot?.visibility = View.VISIBLE
             updateModeToggleVisuals(mode)
             updateAutoScrollVisuals(autoScrollEnabled)
+            subPillRow?.visibility = View.VISIBLE
             loadingSpinner?.visibility = View.VISIBLE
-            statusBadge?.text = if (mode == TranslationMode.DEEP_GEMINI) "AI..." else "Dịch..."
+            statusBadge?.text = if (mode == TranslationMode.DEEP_GEMINI) "Đang dịch Gemini AI..." else "Đang dịch..."
             errorBanner?.visibility = View.GONE
             errorBanner?.text = statusMessage
             copyBtn?.isEnabled = false
             copyBtn?.alpha = 0.45f
+            bringPillToFrontInternal()
         }
     }
 
@@ -109,17 +114,14 @@ class OverlayController(
             val srcName = SupportedLanguages.displayName(result.detectedSourceLang)
             val dstName = SupportedLanguages.displayName(result.targetLang)
             val timeSec = String.format("%.1fs", result.elapsedMs / 1000.0)
-            statusBadge?.text = if (result.isError) {
-                "Lỗi"
-            } else {
-                "$srcName→$dstName $timeSec"
-            }
-
             if (result.isError) {
+                subPillRow?.visibility = View.GONE
                 errorBanner?.text = result.translatedText
                 errorBanner?.visibility = View.VISIBLE
                 removeBoxViewsInternal()
             } else {
+                subPillRow?.visibility = View.VISIBLE
+                statusBadge?.text = "$srcName → $dstName • $timeSec"
                 errorBanner?.visibility = View.GONE
                 attachBoxViewsInternal(
                     blocks = result.blocks,
@@ -127,6 +129,9 @@ class OverlayController(
                     srcHeight = result.sourceHeight
                 )
             }
+
+            // Đảm bảo thanh Floating Pill luôn nằm ở lớp trên cùng (top Z-order)
+            bringPillToFrontInternal()
 
             val canCopy = lastTranslatedText.isNotBlank()
             copyBtn?.isEnabled = canCopy
@@ -160,13 +165,16 @@ class OverlayController(
             if (pill != null) {
                 safeRemoveView(pill)
                 pillRoot = null
+                pillLayoutParams = null
             }
             btnFast = null
             btnDeep = null
             btnAutoScroll = null
+            btnStop = null
+            copyBtn = null
+            subPillRow = null
             statusBadge = null
             loadingSpinner = null
-            copyBtn = null
             errorBanner = null
             autoScrollEnabled = false
             onDismissed()
@@ -183,22 +191,15 @@ class OverlayController(
         }.getOrElse { fallbackStatusBarHeightPx() }
     }
 
+    /**
+     * Vùng loại trừ nghiêm ngặt phía trên màn hình (StatusBar + thanh Floating Pill + khoảng đệm)
+     * để không bao giờ OCR hay vẽ hộp chữ đè lên thanh công cụ.
+     */
+    fun getTopExclusionPx(): Int = getStatusBarHeightPx() + dp(56)
+
     fun getPillExclusionRect(): Rect? {
-        val pill = pillRoot ?: return null
-        if (pill.width > 0 && pill.height > 0) {
-            val loc = IntArray(2)
-            pill.getLocationOnScreen(loc)
-            val pad = dp(6)
-            return Rect(
-                max(0, loc[0] - pad),
-                max(0, loc[1] - pad),
-                loc[0] + pill.width + pad,
-                loc[1] + pill.height + pad
-            )
-        }
         val bounds = windowManager.currentWindowMetrics.bounds
-        val top = getStatusBarHeightPx()
-        return Rect(0, top, bounds.width(), top + dp(62))
+        return Rect(0, 0, bounds.width(), getTopExclusionPx())
     }
 
     private fun ensurePillAttached() {
@@ -209,28 +210,29 @@ class OverlayController(
             gravity = Gravity.CENTER_HORIZONTAL
         }
 
+        // Hàng chính 1 dòng duy nhất, không xuống dòng: [Nhanh] | [AI] | [Cuộn] | [Dừng] | [Copy] | [✕]
         val pill = LinearLayout(appContext).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(5), dp(4), dp(5), dp(4))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dpF(26f)
-                setColor(Color.parseColor("#EB0F172A"))
-                setStroke(dp(1), Color.parseColor("#6638BDF8"))
+                cornerRadius = dpF(24f)
+                setColor(Color.parseColor("#F00F172A"))
+                setStroke(dp(1), Color.parseColor("#8838BDF8"))
             }
-            elevation = dpF(12f)
+            elevation = dpF(16f)
         }
 
         btnFast = createPillTab("Nhanh") {
-            if (currentMode != TranslationMode.FAST_MLKIT) {
+            if (currentMode != TranslationMode.FAST_MLKIT || boxViews.isEmpty()) {
                 currentMode = TranslationMode.FAST_MLKIT
                 updateModeToggleVisuals(currentMode)
                 onSwitchMode(TranslationMode.FAST_MLKIT)
             }
         }
-        btnDeep = createPillTab("Sâu AI") {
-            if (currentMode != TranslationMode.DEEP_GEMINI) {
+        btnDeep = createPillTab("AI") {
+            if (currentMode != TranslationMode.DEEP_GEMINI || boxViews.isEmpty()) {
                 currentMode = TranslationMode.DEEP_GEMINI
                 updateModeToggleVisuals(currentMode)
                 onSwitchMode(TranslationMode.DEEP_GEMINI)
@@ -241,27 +243,30 @@ class OverlayController(
             updateAutoScrollVisuals(autoScrollEnabled)
             onToggleAutoScroll(autoScrollEnabled)
             val msg = if (autoScrollEnabled) {
-                "Đã BẬT tự dịch khi cuộn"
+                "Đã BẬT tự dịch khi cuộn (500ms)"
             } else {
                 "Đã TẮT tự dịch khi cuộn"
             }
             Toast.makeText(appContext, msg, Toast.LENGTH_SHORT).show()
         }
-
-        loadingSpinner = ProgressBar(appContext, null, android.R.attr.progressBarStyleSmall).apply {
-            isIndeterminate = true
-            visibility = View.VISIBLE
-        }
-
-        statusBadge = TextView(appContext).apply {
-            text = "Dịch..."
-            setTextColor(Color.parseColor("#CBD5E1"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-            setPadding(dp(4), 0, dp(4), 0)
+        btnStop = createPillTab("Dừng") {
+            autoScrollEnabled = false
+            updateAutoScrollVisuals(false)
+            loadingSpinner?.visibility = View.GONE
+            removeBoxViewsInternal()
+            subPillRow?.visibility = View.VISIBLE
+            statusBadge?.text = "Đã tạm dừng"
+            errorBanner?.visibility = View.GONE
+            onStopPause()
+            Toast.makeText(appContext, "Đã tạm dừng dịch", Toast.LENGTH_SHORT).show()
+        }.apply {
+            setTextColor(Color.parseColor("#FCA5A5"))
         }
 
         copyBtn = TextView(appContext).apply {
             text = "Copy"
+            isSingleLine = true
+            maxLines = 1
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#04101E"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
@@ -277,9 +282,11 @@ class OverlayController(
 
         val closeBtn = TextView(appContext).apply {
             text = "✕"
+            isSingleLine = true
+            maxLines = 1
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#F8FAFC"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setTypeface(typeface, Typeface.BOLD)
             setPadding(dp(8), dp(4), dp(8), dp(4))
             background = roundedBg("#334155", 16f)
@@ -288,12 +295,8 @@ class OverlayController(
 
         pill.addView(btnFast, wrapMarginEnd(2))
         pill.addView(btnDeep, wrapMarginEnd(2))
-        pill.addView(btnAutoScroll, wrapMarginEnd(4))
-        pill.addView(
-            loadingSpinner,
-            LinearLayout.LayoutParams(dp(14), dp(14)).apply { marginEnd = dp(2) }
-        )
-        pill.addView(statusBadge, wrapMarginEnd(3))
+        pill.addView(btnAutoScroll, wrapMarginEnd(2))
+        pill.addView(btnStop, wrapMarginEnd(4))
         pill.addView(copyBtn, wrapMarginEnd(4))
         pill.addView(closeBtn, wrapMarginEnd(0))
 
@@ -303,6 +306,43 @@ class OverlayController(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
+        )
+
+        // Sub-pill trạng thái nhỏ gọn nằm ngay dưới thanh chính
+        subPillRow = LinearLayout(appContext).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(dp(8), dp(2), dp(8), dp(2))
+            background = roundedBg("#CC0F172A", 10f)
+        }
+        loadingSpinner = ProgressBar(appContext, null, android.R.attr.progressBarStyleSmall).apply {
+            isIndeterminate = true
+            visibility = View.GONE
+        }
+        statusBadge = TextView(appContext).apply {
+            isSingleLine = true
+            maxLines = 1
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+        }
+        subPillRow?.addView(
+            loadingSpinner,
+            LinearLayout.LayoutParams(dp(12), dp(12)).apply { marginEnd = dp(4) }
+        )
+        subPillRow?.addView(
+            statusBadge,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+        topColumn.addView(
+            subPillRow,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(3) }
         )
 
         errorBanner = TextView(appContext).apply {
@@ -340,12 +380,22 @@ class OverlayController(
         runCatching {
             windowManager.addView(topColumn, params)
             pillRoot = topColumn
+            pillLayoutParams = params
         }.onFailure { err ->
             Toast.makeText(
                 appContext,
                 "Không thể hiển thị thanh nổi: ${err.localizedMessage}",
                 Toast.LENGTH_SHORT
             ).show()
+        }
+    }
+
+    private fun bringPillToFrontInternal() {
+        val pill = pillRoot ?: return
+        val params = pillLayoutParams ?: return
+        runCatching {
+            windowManager.removeViewImmediate(pill)
+            windowManager.addView(pill, params)
         }
     }
 
@@ -364,7 +414,7 @@ class OverlayController(
 
         val scaleX = if (srcWidth > 0) screenW.toFloat() / srcWidth.toFloat() else 1f
         val scaleY = if (srcHeight > 0) screenH.toFloat() / srcHeight.toFloat() else 1f
-        val statusTop = getStatusBarHeightPx()
+        val topExclusion = getTopExclusionPx().toFloat()
         val margin = dpF(2f)
         val boxPadH = dpF(4f)
         val boxPadV = dpF(2f)
@@ -380,6 +430,11 @@ class OverlayController(
             var right = block.boundingBox.right * scaleX + boxPadH
             var bottom = block.boundingBox.bottom * scaleY + boxPadV
 
+            // Tuyệt đối không vẽ hộp chữ nào xâm phạm vùng StatusBar + Floating Pill
+            if (bottom <= topExclusion + minBoxH * 0.5f || top < topExclusion) {
+                continue
+            }
+
             if (right - left < minBoxW) {
                 val cx = (left + right) * 0.5f
                 left = cx - minBoxW * 0.5f
@@ -391,7 +446,7 @@ class OverlayController(
                 bottom = cy + minBoxH * 0.5f
             }
 
-            val minTop = statusTop + margin
+            val minTop = topExclusion + margin
             left = left.coerceIn(margin, max(margin, screenW - margin - minBoxW))
             top = top.coerceIn(minTop, max(minTop, screenH - margin - minBoxH))
             right = right.coerceIn(left + minBoxW, screenW - margin)
@@ -493,10 +548,12 @@ class OverlayController(
     private fun createPillTab(label: String, onClick: () -> Unit): TextView {
         return TextView(appContext).apply {
             text = label
+            isSingleLine = true
+            maxLines = 1
             gravity = Gravity.CENTER
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dp(8), dp(5), dp(8), dp(5))
+            setPadding(dp(7), dp(5), dp(7), dp(5))
             setOnClickListener { onClick() }
         }
     }

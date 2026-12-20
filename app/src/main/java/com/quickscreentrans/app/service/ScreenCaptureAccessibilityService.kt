@@ -20,8 +20,10 @@ import kotlinx.coroutines.launch
 import java.lang.ref.WeakReference
 
 /**
- * Dịch vụ Trợ năng sử dụng AccessibilityService.takeScreenshot (Android 11+)
- * để chụp toàn màn hình không cần MediaProjection, hỗ trợ tự dịch lại khi cuộn trang (debounce + LRU cache).
+ * Dịch vụ Trợ năng sử dụng AccessibilityService.takeScreenshot (Android 11+):
+ * - Chờ đúng 1000ms sau khi thu gọn Control Center để không chụp dính thanh thông báo.
+ * - Tự động xóa sạch overlay khi thoát app / đổi sang ứng dụng khác (TYPE_WINDOW_STATE_CHANGED).
+ * - Debounce 500ms khi cuộn/lướt ở chế độ Live (TYPE_VIEW_SCROLLED) + LRU cache siêu nhanh.
  */
 class ScreenCaptureAccessibilityService : AccessibilityService() {
 
@@ -30,38 +32,73 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     private var lastScreenshotElapsedMs: Long = 0L
     private var captureGeneration: Long = 0L
 
+    @Volatile
+    private var activeTargetPackage: String? = null
+
+    @Volatile
+    private var currentForegroundPackage: String? = null
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         activeRef = WeakReference(this)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (event == null || event.eventType != AccessibilityEvent.TYPE_VIEW_SCROLLED) return
+        if (event == null) return
+        val pkg = event.packageName?.toString() ?: return
+
         // Bỏ qua sự kiện từ chính app QuickScreenTrans
-        if (event.packageName?.toString() == packageName) return
+        if (pkg == packageName) return
 
         val app = application as? QuickScreenTransApp ?: return
-        if (!app.isAutoScrollEnabled || !app.overlayController.isShowing()) return
 
-        // Ngay khi phát hiện cuộn -> tăng thế hệ & ẩn các box cũ để không bị lệch khỏi nội dung
-        captureGeneration++
-        app.overlayController.clearBoxesOnly()
+        when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                if (shouldIgnorePackageSwitch(pkg)) return
+                currentForegroundPackage = pkg
 
-        scrollDebounceJob?.cancel()
-        scrollDebounceJob = serviceScope.launch {
-            delay(SCROLL_DEBOUNCE_MS)
-            if (!app.isAutoScrollEnabled || !app.overlayController.isShowing()) return@launch
-
-            val elapsedSinceLast = SystemClock.elapsedRealtime() - lastScreenshotElapsedMs
-            if (elapsedSinceLast < MIN_SCREENSHOT_INTERVAL_MS) {
-                delay(MIN_SCREENSHOT_INTERVAL_MS - elapsedSinceLast)
+                val tracked = activeTargetPackage
+                if (app.overlayController.isShowing() && tracked != null && pkg != tracked) {
+                    // Người dùng vừa thoát Taobao về màn hình chính hoặc đổi sang app khác -> xóa sạch overlay ngay!
+                    cancelPendingInternal()
+                    activeTargetPackage = null
+                    app.overlayController.dismiss()
+                }
             }
-            if (!app.isAutoScrollEnabled || !app.overlayController.isShowing()) return@launch
 
-            captureAndTranslateInternal(
-                isAutoScroll = true,
-                forceMode = TranslationMode.FAST_MLKIT
-            )
+            AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
+                if (!app.isAutoScrollEnabled || !app.overlayController.isShowing()) return
+
+                // Nếu đang cuộn ở app khác (phòng trường hợp không kịp nhận TYPE_WINDOW_STATE_CHANGED)
+                val tracked = activeTargetPackage
+                if (tracked != null && pkg != tracked && !shouldIgnorePackageSwitch(pkg)) {
+                    cancelPendingInternal()
+                    activeTargetPackage = null
+                    app.overlayController.dismiss()
+                    return
+                }
+
+                // Ngay khi cuộn -> xóa ngay box cũ để không bị lệch và reset debounce 500ms
+                captureGeneration++
+                app.overlayController.clearBoxesOnly()
+
+                scrollDebounceJob?.cancel()
+                scrollDebounceJob = serviceScope.launch {
+                    delay(SCROLL_DEBOUNCE_MS)
+                    if (!app.isAutoScrollEnabled || !app.overlayController.isShowing()) return@launch
+
+                    val elapsedSinceLast = SystemClock.elapsedRealtime() - lastScreenshotElapsedMs
+                    if (elapsedSinceLast < MIN_SCREENSHOT_INTERVAL_MS) {
+                        delay(MIN_SCREENSHOT_INTERVAL_MS - elapsedSinceLast)
+                    }
+                    if (!app.isAutoScrollEnabled || !app.overlayController.isShowing()) return@launch
+
+                    captureAndTranslateInternal(
+                        isAutoScroll = true,
+                        forceMode = TranslationMode.FAST_MLKIT
+                    )
+                }
+            }
         }
     }
 
@@ -70,7 +107,7 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
-        scrollDebounceJob?.cancel()
+        cancelPendingInternal()
         if (activeRef?.get() === this) {
             activeRef = null
         }
@@ -79,10 +116,24 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     }
 
     fun captureAndTranslate() {
-        scrollDebounceJob?.cancel()
+        cancelPendingInternal()
         serviceScope.launch {
             captureAndTranslateInternal(isAutoScroll = false, forceMode = null)
         }
+    }
+
+    private fun cancelPendingInternal() {
+        scrollDebounceJob?.cancel()
+        scrollDebounceJob = null
+        captureGeneration++
+    }
+
+    private fun shouldIgnorePackageSwitch(pkg: String): Boolean {
+        return pkg == "com.android.systemui" ||
+            pkg.contains("inputmethod", ignoreCase = true) ||
+            pkg.contains("gboard", ignoreCase = true) ||
+            pkg.contains("sogou", ignoreCase = true) ||
+            pkg.contains("baidu.input", ignoreCase = true)
     }
 
     private suspend fun captureAndTranslateInternal(
@@ -91,28 +142,34 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     ) {
         val app = application as? QuickScreenTransApp ?: return
         val settings = app.settingsRepository.getCurrentSettings()
-        val statusBarHeight = app.overlayController.getStatusBarHeightPx()
-        val pillExclusion: Rect? = if (isAutoScroll) {
-            app.overlayController.getPillExclusionRect()
-        } else {
-            null
-        }
+        val topExclusionPx = app.overlayController.getTopExclusionPx()
+        val pillExclusion: Rect = app.overlayController.getPillExclusionRect()
+            ?: Rect(0, 0, resources.displayMetrics.widthPixels, topExclusionPx)
 
         if (isAutoScroll) {
             app.overlayController.clearBoxesOnly()
             app.overlayController.setPillVisible(false)
             delay(70L)
         } else {
-            // 1. Đóng toàn bộ thẻ nổi cũ để không chụp dính chính bản dịch
+            // 1. Đóng toàn bộ overlay cũ để không chụp dính chính bản dịch
+            activeTargetPackage = null
             app.overlayController.dismiss()
 
-            // 2. Thu gọn thanh Control Center / Notification Shade (API 31+)
+            // 2. Thu gọn thanh Control Center / Quick Settings (API 31+)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
             }
 
-            // 3. Chờ hoạt ảnh thu gọn + hiệu ứng blur của HyperOS biến mất hoàn toàn
-            delay(settings.captureDelayMs.coerceIn(300L, 1000L))
+            // 3. Chờ đủ độ trễ (mặc định 1000ms) để thanh thông báo HyperOS đóng hẳn
+            delay(settings.captureDelayMs.coerceIn(400L, 1500L))
+
+            // 4. Lưu package đang mở để tự động xóa overlay khi thoát app / về màn hình chính
+            val fgPkg = runCatching {
+                rootInActiveWindow?.packageName?.toString()
+            }.getOrNull() ?: currentForegroundPackage
+            if (fgPkg != null && fgPkg != packageName && !shouldIgnorePackageSwitch(fgPkg)) {
+                activeTargetPackage = fgPkg
+            }
         }
 
         lastScreenshotElapsedMs = SystemClock.elapsedRealtime()
@@ -124,6 +181,12 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
             mainExecutor,
             object : TakeScreenshotCallback {
                 override fun onSuccess(screenshot: ScreenshotResult) {
+                    if (myGeneration != captureGeneration) {
+                        screenshot.hardwareBuffer.close()
+                        if (isAutoScroll) app.overlayController.setPillVisible(true)
+                        return
+                    }
+
                     val hardwareBuffer = screenshot.hardwareBuffer
                     val softwareBitmap = try {
                         val wrapped = Bitmap.wrapHardwareBuffer(
@@ -165,7 +228,7 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
                         val result = app.translationEngine.translateNewCapture(
                             bitmap = softwareBitmap,
                             settings = settings,
-                            excludeTopPx = statusBarHeight,
+                            excludeTopPx = topExclusionPx,
                             excludeRect = pillExclusion,
                             forceMode = forceMode
                         )
@@ -200,7 +263,7 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     }
 
     companion object {
-        private const val SCROLL_DEBOUNCE_MS = 360L
+        private const val SCROLL_DEBOUNCE_MS = 500L
         private const val MIN_SCREENSHOT_INTERVAL_MS = 1050L
 
         @Volatile
@@ -212,6 +275,10 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
             val service = activeRef?.get() ?: return false
             service.captureAndTranslate()
             return true
+        }
+
+        fun cancelPendingAutoScroll() {
+            activeRef?.get()?.cancelPendingInternal()
         }
     }
 }

@@ -4,6 +4,7 @@ import android.app.Application
 import com.quickscreentrans.app.data.SettingsRepository
 import com.quickscreentrans.app.data.TranslationMode
 import com.quickscreentrans.app.overlay.OverlayController
+import com.quickscreentrans.app.service.ScreenCaptureAccessibilityService
 import com.quickscreentrans.app.translation.TranslationEngine
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -38,9 +39,17 @@ class QuickScreenTransApp : Application() {
             },
             onToggleAutoScroll = { enabled ->
                 isAutoScrollEnabled = enabled
+                if (!enabled) {
+                    ScreenCaptureAccessibilityService.cancelPendingAutoScroll()
+                }
+            },
+            onStopPause = {
+                isAutoScrollEnabled = false
+                ScreenCaptureAccessibilityService.cancelPendingAutoScroll()
             },
             onDismissed = {
                 isAutoScrollEnabled = false
+                ScreenCaptureAccessibilityService.cancelPendingAutoScroll()
             }
         )
     }
