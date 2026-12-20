@@ -1,6 +1,8 @@
 package com.quickscreentrans.app.translation
 
 import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Rect
 import com.google.mlkit.common.model.DownloadConditions
 import com.google.mlkit.common.model.RemoteModelManager
 import com.google.mlkit.nl.languageid.LanguageIdentification
@@ -17,7 +19,8 @@ import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 
 /**
- * Xử lý OCR ngoại tuyến (Trung Giản/Phồn thể + Latin/Anh) và dịch nhanh bằng ML Kit Translate.
+ * Xử lý OCR ngoại tuyến (Trung Giản/Phồn thể + Latin/Anh) kèm tọa độ boundingBox
+ * và dịch nhanh từng khối bằng ML Kit Translate.
  */
 class MlKitTranslationProvider {
 
@@ -35,14 +38,50 @@ class MlKitTranslationProvider {
 
     private val modelManager by lazy { RemoteModelManager.getInstance() }
 
-    suspend fun extractText(bitmap: Bitmap): String = withContext(Dispatchers.Default) {
+    suspend fun extractBlocks(bitmap: Bitmap): List<OcrBlock> = withContext(Dispatchers.Default) {
+        if (bitmap.isRecycled) return@withContext emptyList()
         val image = InputImage.fromBitmap(bitmap, 0)
         val result = recognizer.process(image).await()
-        // Giữ nguyên thứ tự các block chữ để dễ đọc trên màn hình mua sắm / chat
-        result.textBlocks
-            .map { it.text.trim() }
-            .filter { it.isNotEmpty() }
-            .joinToString("\n")
+
+        val extracted = mutableListOf<OcrBlock>()
+        var nextId = 0
+        val tallThreshold = (bitmap.height * 0.25f).toInt()
+
+        for (block in result.textBlocks) {
+            val blockBox = block.boundingBox ?: continue
+            val blockText = block.text.trim()
+            if (blockText.isEmpty()) continue
+
+            if (block.lines.size > 4 && blockBox.height() > tallThreshold) {
+                for (line in block.lines) {
+                    val lineBox = line.boundingBox ?: continue
+                    val lineText = line.text.trim()
+                    if (lineText.isEmpty()) continue
+                    extracted.add(
+                        OcrBlock(
+                            id = nextId++,
+                            text = lineText,
+                            boundingBox = Rect(lineBox),
+                            isDarkBackground = sampleIsDarkBackground(bitmap, lineBox)
+                        )
+                    )
+                }
+            } else {
+                extracted.add(
+                    OcrBlock(
+                        id = nextId++,
+                        text = blockText,
+                        boundingBox = Rect(blockBox),
+                        isDarkBackground = sampleIsDarkBackground(bitmap, blockBox)
+                    )
+                )
+            }
+        }
+        extracted
+    }
+
+    suspend fun extractText(bitmap: Bitmap): String {
+        return extractBlocks(bitmap).joinToString("\n") { it.text }
     }
 
     suspend fun detectLanguage(text: String, preferredSource: String): String {
@@ -72,6 +111,53 @@ class MlKitTranslationProvider {
             identified == "vi" -> TranslateLanguage.VIETNAMESE
             cjkCount > 0 -> TranslateLanguage.CHINESE
             else -> TranslateLanguage.ENGLISH
+        }
+    }
+
+    suspend fun translateBlocks(
+        blocks: List<OcrBlock>,
+        sourceLang: String,
+        targetLang: String
+    ): List<TranslatedBlock> = withContext(Dispatchers.IO) {
+        if (blocks.isEmpty()) return@withContext emptyList()
+        val mlSource = normalizeToMlKitCode(sourceLang)
+        val mlTarget = normalizeToMlKitCode(targetLang)
+
+        if (mlSource == mlTarget) {
+            return@withContext blocks.map { b ->
+                TranslatedBlock(
+                    id = b.id,
+                    originalText = b.text,
+                    translatedText = b.text,
+                    boundingBox = Rect(b.boundingBox),
+                    isDarkBackground = b.isDarkBackground
+                )
+            }
+        }
+
+        val options = TranslatorOptions.Builder()
+            .setSourceLanguage(mlSource)
+            .setTargetLanguage(mlTarget)
+            .build()
+
+        val translator = Translation.getClient(options)
+        try {
+            val conditions = DownloadConditions.Builder().build()
+            translator.downloadModelIfNeeded(conditions).await()
+            blocks.map { block ->
+                val translated = runCatching {
+                    translator.translate(block.text).await().trim()
+                }.getOrDefault(block.text)
+                TranslatedBlock(
+                    id = block.id,
+                    originalText = block.text,
+                    translatedText = translated.ifBlank { block.text },
+                    boundingBox = Rect(block.boundingBox),
+                    isDarkBackground = block.isDarkBackground
+                )
+            }
+        } finally {
+            translator.close()
         }
     }
 
@@ -134,6 +220,49 @@ class MlKitTranslationProvider {
     fun close() {
         recognizer.close()
         languageIdentifier.close()
+    }
+
+    /**
+     * Lấy mẫu độ sáng trung bình xung quanh khung chữ gốc để chọn hộp nền trắng/đen dễ đọc nhất.
+     */
+    private fun sampleIsDarkBackground(bitmap: Bitmap, box: Rect): Boolean {
+        return try {
+            val maxX = bitmap.width - 1
+            val maxY = bitmap.height - 1
+            if (maxX <= 0 || maxY <= 0) return true
+
+            val pad = 4
+            val left = (box.left - pad).coerceIn(0, maxX)
+            val right = (box.right + pad).coerceIn(0, maxX)
+            val top = (box.top - pad).coerceIn(0, maxY)
+            val bottom = (box.bottom + pad).coerceIn(0, maxY)
+            val midX = ((left + right) / 2).coerceIn(0, maxX)
+            val midY = ((top + bottom) / 2).coerceIn(0, maxY)
+
+            val coords = listOf(
+                left to top,
+                midX to top,
+                right to top,
+                left to bottom,
+                midX to bottom,
+                right to bottom,
+                left to midY,
+                right to midY
+            )
+
+            var lumaSum = 0.0
+            for ((x, y) in coords) {
+                val pixel = bitmap.getPixel(x, y)
+                val r = Color.red(pixel)
+                val g = Color.green(pixel)
+                val b = Color.blue(pixel)
+                lumaSum += (0.299 * r) + (0.587 * g) + (0.114 * b)
+            }
+            val avgLuma = lumaSum / coords.size
+            avgLuma < 145.0
+        } catch (_: Throwable) {
+            true
+        }
     }
 
     private fun normalizeToMlKitCode(code: String): String = when (code.lowercase()) {

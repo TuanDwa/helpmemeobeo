@@ -1,6 +1,7 @@
 package com.quickscreentrans.app.translation
 
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.util.Base64
 import com.quickscreentrans.app.data.SupportedLanguages
 import kotlinx.coroutines.Dispatchers
@@ -17,8 +18,8 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Dịch sâu bằng Gemini 2.5 Flash (gửi ảnh màn hình đã nén JPEG kèm prompt thương mại Taobao/得物,
- * tự fallback sang văn bản OCR nếu không có ảnh).
+ * Dịch sâu bằng Gemini 2.5 Flash (gửi ảnh màn hình đã nén JPEG kèm danh sách khối OCR có id
+ * để trả về đúng bản dịch cho từng tọa độ boundingBox trên màn hình Taobao / 得物).
  */
 class GeminiTranslationProvider {
 
@@ -27,6 +28,124 @@ class GeminiTranslationProvider {
         .readTimeout(40, TimeUnit.SECONDS)
         .writeTimeout(25, TimeUnit.SECONDS)
         .build()
+
+    suspend fun translateBlocksDeep(
+        apiKey: String,
+        bitmap: Bitmap?,
+        blocks: List<OcrBlock>,
+        sourceLang: String,
+        targetLang: String
+    ): Result<List<TranslatedBlock>> = withContext(Dispatchers.IO) {
+        val trimmedKey = apiKey.trim()
+        if (trimmedKey.isEmpty()) {
+            return@withContext Result.failure(
+                IllegalStateException("Chưa nhập Gemini API Key. Hãy mở app QuickScreenTrans để nhập và lưu key.")
+            )
+        }
+
+        // Nếu ML Kit không tìm thấy khung chữ nào, dịch toàn ảnh và bọc trong 1 khung giữa màn hình
+        if (blocks.isEmpty()) {
+            val fallback = translateDeep(
+                apiKey = trimmedKey,
+                bitmap = bitmap,
+                ocrFallbackText = "",
+                sourceLang = sourceLang,
+                targetLang = targetLang
+            )
+            return@withContext fallback.map { text ->
+                val w = if (bitmap != null && !bitmap.isRecycled) bitmap.width else 1080
+                val h = if (bitmap != null && !bitmap.isRecycled) bitmap.height else 2400
+                listOf(
+                    TranslatedBlock(
+                        id = 0,
+                        originalText = "",
+                        translatedText = text,
+                        boundingBox = Rect(
+                            (w * 0.08f).roundToInt(),
+                            (h * 0.25f).roundToInt(),
+                            (w * 0.92f).roundToInt(),
+                            (h * 0.72f).roundToInt()
+                        ),
+                        isDarkBackground = true
+                    )
+                )
+            }
+        }
+
+        val targetName = SupportedLanguages.displayName(targetLang)
+        val sourceHint = if (sourceLang == "auto") {
+            "tự nhận diện ngôn ngữ gốc (ưu tiên tiếng Trung Giản/Phồn thể và tiếng Anh)"
+        } else {
+            "từ tiếng ${SupportedLanguages.displayName(sourceLang)}"
+        }
+
+        val blockLines = blocks.joinToString("\n") { b ->
+            val singleLine = b.text.replace("\n", " / ").take(260)
+            "[${b.id}] $singleLine"
+        }
+
+        val prompt = """
+            Bạn là chuyên gia dịch màn hình điện thoại sang tiếng $targetName ($sourceHint).
+            Dựa vào ảnh chụp màn hình và danh sách khối chữ OCR đánh số bên dưới, hãy dịch từng khối ngắn gọn, tự nhiên, đúng ngữ cảnh giao tiếp thực tế và mua sắm Trung Quốc (Taobao, Tmall, 得物 Dewu, Pinduoduo, 1688, WeChat: giá tệ, voucher, size, màu, phí ship, nút bấm).
+            Trả về DUY NHẤT JSON đúng cấu trúc sau (giữ nguyên id, không thêm markdown):
+            {"items":[{"id":0,"t":"bản dịch ngắn gọn"}]}
+
+            Danh sách khối chữ:
+            $blockLines
+        """.trimIndent()
+
+        runCatching {
+            val parts = JSONArray()
+            parts.put(JSONObject().put("text", prompt))
+
+            if (bitmap != null && !bitmap.isRecycled) {
+                val base64Jpeg = encodeBitmapToBase64Jpeg(bitmap)
+                parts.put(
+                    JSONObject().put(
+                        "inline_data",
+                        JSONObject()
+                            .put("mime_type", "image/jpeg")
+                            .put("data", base64Jpeg)
+                    )
+                )
+            }
+
+            val payload = JSONObject()
+                .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
+                .put(
+                    "generationConfig",
+                    JSONObject()
+                        .put("temperature", 0.2)
+                        .put("maxOutputTokens", 1800)
+                        .put("responseMimeType", "application/json")
+                )
+
+            val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$trimmedKey"
+            val request = Request.Builder()
+                .url(url)
+                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IllegalStateException(extractApiError(body, response.code))
+                }
+                val rawText = parseGeminiText(body)
+                val mapped = parseJsonTranslations(rawText)
+                blocks.map { block ->
+                    val translated = mapped[block.id]?.trim().orEmpty()
+                    TranslatedBlock(
+                        id = block.id,
+                        originalText = block.text,
+                        translatedText = if (translated.isNotEmpty()) translated else block.text,
+                        boundingBox = Rect(block.boundingBox),
+                        isDarkBackground = block.isDarkBackground
+                    )
+                }
+            }
+        }
+    }
 
     suspend fun translateDeep(
         apiKey: String,
@@ -69,7 +188,7 @@ class GeminiTranslationProvider {
                     parts.put(
                         JSONObject().put(
                             "text",
-                            "Văn bản OCR tham khảo (có thể thiếu chữ trên banner ảnh):\n${ocrFallbackText.take(2500)}"
+                            "Văn bản OCR tham khảo:\n${ocrFallbackText.take(2500)}"
                         )
                     )
                 }
@@ -98,22 +217,42 @@ class GeminiTranslationProvider {
             client.newCall(request).execute().use { response ->
                 val body = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
-                    val errorMsg = extractApiError(body, response.code)
-                    throw IllegalStateException(errorMsg)
+                    throw IllegalStateException(extractApiError(body, response.code))
                 }
                 parseGeminiText(body)
             }
         }
     }
 
+    private fun parseJsonTranslations(rawText: String): Map<Int, String> {
+        val cleaned = rawText
+            .trim()
+            .removePrefix("```json")
+            .removePrefix("```")
+            .removeSuffix("```")
+            .trim()
+
+        val resultMap = mutableMapOf<Int, String>()
+        val root = JSONObject(cleaned)
+        val items = root.optJSONArray("items") ?: return resultMap
+        for (i in 0 until items.length()) {
+            val obj = items.optJSONObject(i) ?: continue
+            val id = obj.optInt("id", -1)
+            val text = obj.optString("t", "").trim()
+            if (id >= 0 && text.isNotEmpty()) {
+                resultMap[id] = text
+            }
+        }
+        return resultMap
+    }
+
     private fun buildPrompt(sourceHint: String, targetName: String): String = """
         Bạn là chuyên gia dịch màn hình điện thoại sang tiếng $targetName ($sourceHint).
-        Hãy dịch toàn bộ nội dung quan trọng trên ảnh chụp màn hình một cách tự nhiên, ngắn gọn, dễ đọc ngay trên thẻ nổi.
+        Hãy dịch toàn bộ nội dung quan trọng trên ảnh chụp màn hình một cách tự nhiên, ngắn gọn, dễ đọc ngay trên khung nổi.
         Quy tắc:
         - Nếu là ứng dụng mua sắm / giao tiếp Trung Quốc (Taobao, Tmall, 得物 Dewu, Pinduoduo, 1688, WeChat): ưu tiên ngữ cảnh thực tế/thương mại (giá tiền tệ, voucher/mã giảm giá, kích thước/màu sắc, phí ship, nút đặt hàng, đánh giá, bảo hành).
         - Bao gồm cả chữ nằm trên banner/ảnh sản phẩm mà OCR dễ bỏ sót.
-        - Trình bày theo từng dòng hoặc gạch đầu dòng gọn gàng.
-        - Không giải thích dài dòng, không thêm lời chào, chỉ xuất bản dịch.
+        - Trình bày theo từng dòng gọn gàng, không thêm lời chào.
     """.trimIndent()
 
     private fun encodeBitmapToBase64Jpeg(bitmap: Bitmap): String {
