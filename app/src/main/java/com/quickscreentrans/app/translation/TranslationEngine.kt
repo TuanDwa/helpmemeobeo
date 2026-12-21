@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.SystemClock
 import com.quickscreentrans.app.data.AppSettings
+import com.quickscreentrans.app.data.ChatLangPair
 import com.quickscreentrans.app.data.TranslationMode
 
 /**
@@ -61,6 +62,65 @@ class TranslationEngine(
 
     suspend fun downloadOfflineModels(onProgress: (String) -> Unit): Result<OfflineModelStatus> =
         mlKitProvider.ensureCoreModelsDownloaded(onProgress)
+
+    /**
+     * Dịch tin nhắn đang gõ trong ô nhập liệu (In-Place Chat Translator) theo cặp ngôn ngữ 2 chiều.
+     * Trả về Pair(ngôn ngữ đích, bản dịch).
+     */
+    suspend fun translateChatInput(
+        text: String,
+        pair: ChatLangPair,
+        mode: TranslationMode,
+        settings: AppSettings
+    ): Result<Pair<String, String>> {
+        val clean = text.trim()
+        if (clean.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Ô nhập liệu đang trống."))
+        }
+
+        val (sourceLang, targetLang) = resolveChatDirection(clean, pair)
+
+        return if (mode == TranslationMode.DEEP_GEMINI) {
+            geminiProvider.translateChatMessage(
+                apiKey = settings.geminiApiKey,
+                text = clean,
+                sourceLang = sourceLang,
+                targetLang = targetLang
+            ).map { translated -> targetLang to translated }
+        } else {
+            runCatching {
+                val translated = mlKitProvider.translateText(
+                    text = clean,
+                    sourceLang = sourceLang,
+                    targetLang = targetLang
+                ).trim()
+                if (translated.isEmpty()) {
+                    throw IllegalStateException("Không nhận được bản dịch ML Kit.")
+                }
+                targetLang to translated
+            }
+        }
+    }
+
+    private suspend fun resolveChatDirection(text: String, pair: ChatLangPair): Pair<String, String> {
+        val hasCjk = text.any { ch -> ch in '\u4E00'..'\u9FFF' || ch in '\u3400'..'\u4DBF' }
+        val hasViDiacritics = text.any { ch ->
+            ch in "ăâđêôơưĂÂĐÊÔƠƯáàảãạấầẩẫậắằẳẵặéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ"
+        }
+
+        return when (pair) {
+            ChatLangPair.VI_ZH -> if (hasCjk) "zh" to "vi" else "vi" to "zh"
+            ChatLangPair.ZH_EN -> if (hasCjk) "zh" to "en" else "en" to "zh"
+            ChatLangPair.VI_EN -> {
+                if (hasViDiacritics) {
+                    "vi" to "en"
+                } else {
+                    val detected = mlKitProvider.detectLanguage(text, "auto")
+                    if (detected == "en") "en" to "vi" else "vi" to "en"
+                }
+            }
+        }
+    }
 
     private suspend fun executeTranslation(
         mode: TranslationMode,

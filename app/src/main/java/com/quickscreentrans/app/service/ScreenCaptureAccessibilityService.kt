@@ -1,14 +1,21 @@
 package com.quickscreentrans.app.service
 
 import android.accessibilityservice.AccessibilityService
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Build
+import android.os.Bundle
 import android.os.SystemClock
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Toast
 import com.quickscreentrans.app.QuickScreenTransApp
+import com.quickscreentrans.app.data.ChatLangPair
+import com.quickscreentrans.app.data.SupportedLanguages
 import com.quickscreentrans.app.data.TranslationMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -20,10 +27,11 @@ import kotlinx.coroutines.launch
 import java.lang.ref.WeakReference
 
 /**
- * Dịch vụ Trợ năng sử dụng AccessibilityService.takeScreenshot (Android 11+):
- * - Chờ đúng 1000ms sau khi thu gọn Control Center để không chụp dính thanh thông báo.
- * - Tự động xóa sạch overlay khi thoát app / đổi sang ứng dụng khác (TYPE_WINDOW_STATE_CHANGED).
- * - Debounce 500ms khi cuộn/lướt ở chế độ Live (TYPE_VIEW_SCROLLED) + LRU cache siêu nhanh.
+ * Dịch vụ Trợ năng đa nhiệm:
+ * 1. Chụp màn hình không cần MediaProjection (chờ 1000ms sau khi đóng Control Center).
+ * 2. Tự động xóa sạch overlay khi thoát app / đổi sang ứng dụng khác (TYPE_WINDOW_STATE_CHANGED).
+ * 3. Tự reset & dịch lại sau 500ms khi cuộn trang (TYPE_VIEW_SCROLLED) + LRU cache.
+ * 4. Dịch bàn phím ngay tại chỗ (In-Place Chat Translator: VI ⇄ ZH ⇄ EN) qua ACTION_SET_TEXT.
  */
 class ScreenCaptureAccessibilityService : AccessibilityService() {
 
@@ -37,6 +45,12 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
 
     @Volatile
     private var currentForegroundPackage: String? = null
+
+    @Volatile
+    private var chatDismissedForPackage: String? = null
+
+    @Volatile
+    private var lastEditableText: String = ""
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -55,21 +69,37 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
                 if (shouldIgnorePackageSwitch(pkg)) return
+                val changedApp = currentForegroundPackage != null && currentForegroundPackage != pkg
                 currentForegroundPackage = pkg
+
+                if (changedApp) {
+                    chatDismissedForPackage = null
+                    lastEditableText = ""
+                    app.chatOverlayController.hide()
+                }
 
                 val tracked = activeTargetPackage
                 if (app.overlayController.isShowing() && tracked != null && pkg != tracked) {
-                    // Người dùng vừa thoát Taobao về màn hình chính hoặc đổi sang app khác -> xóa sạch overlay ngay!
+                    // Thoát app về màn hình chính hoặc đổi sang app khác -> xóa sạch overlay cũ ngay!
                     cancelPendingInternal()
                     activeTargetPackage = null
                     app.overlayController.dismiss()
                 }
             }
 
+            AccessibilityEvent.TYPE_VIEW_FOCUSED -> {
+                if (shouldIgnorePackageSwitch(pkg)) return
+                handleEditableEvent(app, pkg, event)
+            }
+
+            AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
+                if (shouldIgnorePackageSwitch(pkg)) return
+                handleEditableEvent(app, pkg, event)
+            }
+
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
                 if (!app.isAutoScrollEnabled || !app.overlayController.isShowing()) return
 
-                // Nếu đang cuộn ở app khác (phòng trường hợp không kịp nhận TYPE_WINDOW_STATE_CHANGED)
                 val tracked = activeTargetPackage
                 if (tracked != null && pkg != tracked && !shouldIgnorePackageSwitch(pkg)) {
                     cancelPendingInternal()
@@ -78,7 +108,6 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
                     return
                 }
 
-                // Ngay khi cuộn -> xóa ngay box cũ để không bị lệch và reset debounce 500ms
                 captureGeneration++
                 app.overlayController.clearBoxesOnly()
 
@@ -99,6 +128,134 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
                     )
                 }
             }
+        }
+    }
+
+    private fun handleEditableEvent(
+        app: QuickScreenTransApp,
+        pkg: String,
+        event: AccessibilityEvent
+    ) {
+        val node = event.source ?: runCatching {
+            rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        }.getOrNull()
+
+        if (node == null || !node.isEditable || node.isPassword) {
+            if (event.eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED) {
+                app.chatOverlayController.hide()
+            }
+            return
+        }
+
+        // Cập nhật cache text mới nhất để dự phòng nếu node.text trả về null lúc bấm dịch
+        val nodeText = if (node.isShowingHintText) "" else node.text?.toString().orEmpty()
+        val eventText = event.text?.joinToString("").orEmpty()
+        val currentText = nodeText.ifBlank { eventText }
+        if (currentText.isNotBlank() && !node.isShowingHintText) {
+            lastEditableText = currentText
+        }
+
+        if (chatDismissedForPackage == pkg) return
+
+        serviceScope.launch {
+            val settings = app.settingsRepository.getCurrentSettings()
+            if (!settings.chatTranslatorEnabled) {
+                app.chatOverlayController.hide()
+                return@launch
+            }
+            app.chatOverlayController.show(
+                pair = settings.chatLangPair,
+                mode = settings.defaultMode
+            )
+        }
+    }
+
+    private fun translateFocusedInput(pair: ChatLangPair, mode: TranslationMode) {
+        val app = application as? QuickScreenTransApp ?: return
+        val focusedNode = runCatching {
+            rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        }.getOrNull()
+
+        if (focusedNode == null || !focusedNode.isEditable || focusedNode.isPassword) {
+            Toast.makeText(
+                this,
+                "Không tìm thấy ô nhập liệu đang gõ.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+
+        val rawText = if (focusedNode.isShowingHintText) {
+            ""
+        } else {
+            focusedNode.text?.toString().orEmpty()
+        }.ifBlank { lastEditableText }.trim()
+
+        if (rawText.isEmpty()) {
+            Toast.makeText(
+                this,
+                "Hãy gõ nội dung cần dịch vào ô nhập liệu trước.",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
+
+        app.chatOverlayController.setLoading(true)
+        serviceScope.launch {
+            val settings = app.settingsRepository.getCurrentSettings()
+            val result = app.translationEngine.translateChatInput(
+                text = rawText,
+                pair = pair,
+                mode = mode,
+                settings = settings
+            )
+            app.chatOverlayController.setLoading(false)
+
+            result.fold(
+                onSuccess = { (targetLang, translated) ->
+                    lastEditableText = translated
+                    val args = Bundle().apply {
+                        putCharSequence(
+                            AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                            translated
+                        )
+                    }
+                    // Lấy lại focus node mới nhất đề phòng UI chat vừa re-render
+                    val targetNode = runCatching {
+                        rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                    }.getOrNull() ?: focusedNode
+
+                    val replaced = runCatching {
+                        targetNode.isEditable &&
+                            !targetNode.isPassword &&
+                            targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+                    }.getOrDefault(false)
+
+                    if (replaced) {
+                        val dstLabel = SupportedLanguages.displayName(targetLang)
+                        Toast.makeText(
+                            this@ScreenCaptureAccessibilityService,
+                            "Đã dịch sang tiếng $dstLabel",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    } else {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cm.setPrimaryClip(ClipData.newPlainText("QuickScreenTrans-Chat", translated))
+                        Toast.makeText(
+                            this@ScreenCaptureAccessibilityService,
+                            "Đã dịch & copy (bấm Dán)",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                },
+                onFailure = { err ->
+                    Toast.makeText(
+                        this@ScreenCaptureAccessibilityService,
+                        err.localizedMessage ?: "Lỗi dịch tin nhắn.",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            )
         }
     }
 
@@ -146,21 +303,24 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
         val pillExclusion: Rect = app.overlayController.getPillExclusionRect()
             ?: Rect(0, 0, resources.displayMetrics.widthPixels, topExclusionPx)
 
+        val wasChatShowing = app.chatOverlayController.isShowing()
         if (isAutoScroll) {
             app.overlayController.clearBoxesOnly()
             app.overlayController.setPillVisible(false)
+            if (wasChatShowing) app.chatOverlayController.setTemporarilyHidden(true)
             delay(70L)
         } else {
             // 1. Đóng toàn bộ overlay cũ để không chụp dính chính bản dịch
             activeTargetPackage = null
             app.overlayController.dismiss()
+            app.chatOverlayController.hide()
 
-            // 2. Thu gọn thanh Control Center / Quick Settings (API 31+)
+            // 2. Gọi thêm GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE song song với CollapseShadeActivity (API 31+)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
             }
 
-            // 3. Chờ đủ độ trễ (mặc định 1000ms) để thanh thông báo HyperOS đóng hẳn
+            // 3. Chờ đủ độ trễ (mặc định 1000ms) để thanh Control Center HyperOS đóng hẳn
             delay(settings.captureDelayMs.coerceIn(400L, 1500L))
 
             // 4. Lưu package đang mở để tự động xóa overlay khi thoát app / về màn hình chính
@@ -181,6 +341,9 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
             mainExecutor,
             object : TakeScreenshotCallback {
                 override fun onSuccess(screenshot: ScreenshotResult) {
+                    if (wasChatShowing && isAutoScroll) {
+                        app.chatOverlayController.setTemporarilyHidden(false)
+                    }
                     if (myGeneration != captureGeneration) {
                         screenshot.hardwareBuffer.close()
                         if (isAutoScroll) app.overlayController.setPillVisible(true)
@@ -239,6 +402,9 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
                 }
 
                 override fun onFailure(errorCode: Int) {
+                    if (wasChatShowing && isAutoScroll) {
+                        app.chatOverlayController.setTemporarilyHidden(false)
+                    }
                     if (isAutoScroll) {
                         app.overlayController.setPillVisible(true)
                         return
@@ -275,6 +441,15 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
             val service = activeRef?.get() ?: return false
             service.captureAndTranslate()
             return true
+        }
+
+        fun requestTranslateFocusedInput(pair: ChatLangPair, mode: TranslationMode) {
+            activeRef?.get()?.translateFocusedInput(pair, mode)
+        }
+
+        fun markChatPillDismissed() {
+            val service = activeRef?.get() ?: return
+            service.chatDismissedForPackage = service.currentForegroundPackage
         }
 
         fun cancelPendingAutoScroll() {

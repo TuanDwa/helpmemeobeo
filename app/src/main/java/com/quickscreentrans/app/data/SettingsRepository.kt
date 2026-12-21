@@ -3,6 +3,7 @@ package com.quickscreentrans.app.data
 import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
@@ -23,6 +24,8 @@ class SettingsRepository(private val context: Context) {
         val TARGET_LANG = stringPreferencesKey("target_lang")
         val DEFAULT_MODE = stringPreferencesKey("default_mode")
         val CAPTURE_DELAY_MS = longPreferencesKey("capture_delay_ms")
+        val CHAT_TRANSLATOR_ENABLED = booleanPreferencesKey("chat_translator_enabled")
+        val CHAT_LANG_PAIR = stringPreferencesKey("chat_lang_pair")
     }
 
     val settingsFlow: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
@@ -30,12 +33,18 @@ class SettingsRepository(private val context: Context) {
         val mode = runCatching { TranslationMode.valueOf(modeRaw) }
             .getOrDefault(TranslationMode.FAST_MLKIT)
 
+        val pairRaw = prefs[Keys.CHAT_LANG_PAIR] ?: ChatLangPair.VI_ZH.name
+        val chatPair = runCatching { ChatLangPair.valueOf(pairRaw) }
+            .getOrDefault(ChatLangPair.VI_ZH)
+
         AppSettings(
             geminiApiKey = prefs[Keys.GEMINI_API_KEY] ?: "",
             sourceLang = prefs[Keys.SOURCE_LANG] ?: "auto",
             targetLang = prefs[Keys.TARGET_LANG] ?: "vi",
             defaultMode = mode,
-            captureDelayMs = (prefs[Keys.CAPTURE_DELAY_MS] ?: 1000L).coerceIn(400L, 1500L)
+            captureDelayMs = (prefs[Keys.CAPTURE_DELAY_MS] ?: 1000L).coerceIn(400L, 1500L),
+            chatTranslatorEnabled = prefs[Keys.CHAT_TRANSLATOR_ENABLED] ?: true,
+            chatLangPair = chatPair
         )
     }
 
@@ -61,5 +70,13 @@ class SettingsRepository(private val context: Context) {
         context.settingsDataStore.edit {
             it[Keys.CAPTURE_DELAY_MS] = delayMs.coerceIn(400L, 1500L)
         }
+    }
+
+    suspend fun updateChatTranslatorEnabled(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.CHAT_TRANSLATOR_ENABLED] = enabled }
+    }
+
+    suspend fun updateChatLangPair(pair: ChatLangPair) {
+        context.settingsDataStore.edit { it[Keys.CHAT_LANG_PAIR] = pair.name }
     }
 }

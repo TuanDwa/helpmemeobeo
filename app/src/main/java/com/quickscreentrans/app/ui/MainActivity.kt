@@ -48,6 +48,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -326,6 +327,34 @@ private fun MainScreen(app: QuickScreenTransApp) {
                     valueRange = 400f..1500f,
                     steps = 21
                 )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Dịch bàn phím tại chỗ (VI ⇄ ZH ⇄ EN)",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Tự hiện thanh dịch nổi khi gõ trong ô chat (Taobao, Zalo, WeChat...)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Switch(
+                        checked = settings.chatTranslatorEnabled,
+                        onCheckedChange = { enabled ->
+                            scope.launch {
+                                app.settingsRepository.updateChatTranslatorEnabled(enabled)
+                            }
+                        }
+                    )
+                }
             }
 
             // 3. Gói dịch Offline ML Kit

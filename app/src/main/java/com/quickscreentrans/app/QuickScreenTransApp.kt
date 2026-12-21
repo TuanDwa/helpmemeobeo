@@ -3,6 +3,7 @@ package com.quickscreentrans.app
 import android.app.Application
 import com.quickscreentrans.app.data.SettingsRepository
 import com.quickscreentrans.app.data.TranslationMode
+import com.quickscreentrans.app.overlay.ChatOverlayController
 import com.quickscreentrans.app.overlay.OverlayController
 import com.quickscreentrans.app.service.ScreenCaptureAccessibilityService
 import com.quickscreentrans.app.translation.TranslationEngine
@@ -28,6 +29,9 @@ class QuickScreenTransApp : Application() {
     lateinit var overlayController: OverlayController
         private set
 
+    lateinit var chatOverlayController: ChatOverlayController
+        private set
+
     override fun onCreate() {
         super.onCreate()
         settingsRepository = SettingsRepository(this)
@@ -50,6 +54,26 @@ class QuickScreenTransApp : Application() {
             onDismissed = {
                 isAutoScrollEnabled = false
                 ScreenCaptureAccessibilityService.cancelPendingAutoScroll()
+            }
+        )
+
+        chatOverlayController = ChatOverlayController(
+            appContext = this,
+            onCyclePair = { newPair ->
+                appScope.launch {
+                    settingsRepository.updateChatLangPair(newPair)
+                }
+            },
+            onToggleMode = { newMode ->
+                appScope.launch {
+                    settingsRepository.updateDefaultMode(newMode)
+                }
+            },
+            onTranslateClick = { pair, mode ->
+                ScreenCaptureAccessibilityService.requestTranslateFocusedInput(pair, mode)
+            },
+            onUserDismiss = {
+                ScreenCaptureAccessibilityService.markChatPillDismissed()
             }
         )
     }

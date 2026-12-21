@@ -224,6 +224,63 @@ class GeminiTranslationProvider {
         }
     }
 
+    suspend fun translateChatMessage(
+        apiKey: String,
+        text: String,
+        sourceLang: String,
+        targetLang: String
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val trimmedKey = apiKey.trim()
+        if (trimmedKey.isEmpty()) {
+            return@withContext Result.failure(
+                IllegalStateException("Chưa nhập Gemini API Key. Hãy mở app để lưu key hoặc chuyển sang [Nhanh].")
+            )
+        }
+
+        val srcName = SupportedLanguages.displayName(sourceLang)
+        val dstName = SupportedLanguages.displayName(targetLang)
+        val extraHint = if (targetLang == "zh") {
+            "Dùng tiếng Trung Giản thể tự nhiên, lịch sự đúng ngữ cảnh nhắn tin hằng ngày hoặc hỏi shop Taobao/得物/1688."
+        } else {
+            "Giữ giọng văn giao tiếp tự nhiên, lịch sự và ngắn gọn như người bản xứ."
+        }
+
+        val prompt = """
+            Hãy dịch tin nhắn sau từ tiếng $srcName sang tiếng $dstName.
+            $extraHint
+            Chỉ trả về đúng câu bản dịch để gửi ngay, KHÔNG giải thích, KHÔNG đặt trong dấu ngoặc kép.
+
+            Tin nhắn gốc:
+            $text
+        """.trimIndent()
+
+        runCatching {
+            val parts = JSONArray().put(JSONObject().put("text", prompt))
+            val payload = JSONObject()
+                .put("contents", JSONArray().put(JSONObject().put("parts", parts)))
+                .put(
+                    "generationConfig",
+                    JSONObject()
+                        .put("temperature", 0.25)
+                        .put("maxOutputTokens", 400)
+                )
+
+            val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$trimmedKey"
+            val request = Request.Builder()
+                .url(url)
+                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+
+            client.newCall(request).execute().use { response ->
+                val body = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    throw IllegalStateException(extractApiError(body, response.code))
+                }
+                parseGeminiText(body).trim().removeSurrounding("\"")
+            }
+        }
+    }
+
     private fun parseJsonTranslations(rawText: String): Map<Int, String> {
         val cleaned = rawText
             .trim()

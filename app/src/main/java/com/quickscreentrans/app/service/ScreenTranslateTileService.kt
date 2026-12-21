@@ -6,11 +6,14 @@ import android.os.Build
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.widget.Toast
+import com.quickscreentrans.app.ui.CollapseShadeActivity
 import com.quickscreentrans.app.ui.MainActivity
 import com.quickscreentrans.app.util.HyperOsPermissionHelper
 
 /**
  * Phím tắt "Dịch nhanh" trên thanh điều khiển (Control Center) của Xiaomi HyperOS.
+ * Kết hợp startActivityAndCollapse(CollapseShadeActivity) và GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE
+ * để ép HyperOS đóng hẳn Control Center trước khi chờ 1000ms rồi chụp màn hình.
  */
 class ScreenTranslateTileService : TileService() {
 
@@ -30,23 +33,25 @@ class ScreenTranslateTileService : TileService() {
                 "Hãy cấp đủ quyền Trợ năng & Hiển thị trên ứng dụng khác trước khi dùng.",
                 Toast.LENGTH_SHORT
             ).show()
-            openMainActivityAndCollapse()
+            collapseWithActivity(MainActivity::class.java)
             return
         }
 
-        val triggered = ScreenCaptureAccessibilityService.requestCaptureAndTranslate()
-        if (!triggered) {
+        if (!ScreenCaptureAccessibilityService.isConnected()) {
             Toast.makeText(
                 this,
                 "Dịch vụ Trợ năng chưa sẵn sàng (HyperOS có thể vừa tắt nền). Mở lại app để kiểm tra.",
                 Toast.LENGTH_LONG
             ).show()
-            openMainActivityAndCollapse()
+            collapseWithActivity(MainActivity::class.java)
             return
         }
 
-        // Trên Android 11 (API 30) chưa có GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE,
-        // nhắc nhẹ nếu cần mở lại Control Center bằng tay.
+        // 1. Ép thu gọn Control Center của HyperOS bằng Activity trong suốt tự finish() ngay
+        collapseWithActivity(CollapseShadeActivity::class.java)
+
+        // 2. Đồng thời gọi GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE + chờ đúng 1000ms rồi chụp
+        ScreenCaptureAccessibilityService.requestCaptureAndTranslate()
         refreshTileState()
     }
 
@@ -62,14 +67,18 @@ class ScreenTranslateTileService : TileService() {
         tile.updateTile()
     }
 
-    private fun openMainActivityAndCollapse() {
-        val intent = Intent(this, MainActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+    private fun collapseWithActivity(targetClass: Class<*>) {
+        val intent = Intent(this, targetClass).apply {
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_NO_ANIMATION
+            )
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             val pi = PendingIntent.getActivity(
                 this,
-                0,
+                targetClass.hashCode(),
                 intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )

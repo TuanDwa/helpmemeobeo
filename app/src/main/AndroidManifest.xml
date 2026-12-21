@@ -25,6 +25,15 @@
             </intent-filter>
         </activity>
 
+        <!-- Activity trong suốt dùng để ép đóng Control Center trên HyperOS qua startActivityAndCollapse -->
+        <activity
+            android:name=".ui.CollapseShadeActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.QuickScreenTrans.Transparent" />
+
         <!-- Dịch vụ Trợ năng dùng takeScreenshot API trên Android 11+ (không cần MediaProjection) -->
         <service
             android:name=".service.ScreenCaptureAccessibilityService"

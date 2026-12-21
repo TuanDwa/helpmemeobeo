@@ -5,6 +5,21 @@ enum class TranslationMode(val label: String) {
     DEEP_GEMINI("Sâu - Gemini AI")
 }
 
+enum class ChatLangPair(
+    val shortLabel: String,
+    val langA: String,
+    val langB: String
+) {
+    VI_ZH("VI⇄ZH", "vi", "zh"),
+    VI_EN("VI⇄EN", "vi", "en"),
+    ZH_EN("ZH⇄EN", "zh", "en");
+
+    fun next(): ChatLangPair {
+        val all = entries
+        return all[(ordinal + 1) % all.size]
+    }
+}
+
 data class LanguageOption(
     val code: String,
     val label: String
@@ -41,5 +56,7 @@ data class AppSettings(
     val sourceLang: String = "auto",
     val targetLang: String = "vi",
     val defaultMode: TranslationMode = TranslationMode.FAST_MLKIT,
-    val captureDelayMs: Long = 1000L
+    val captureDelayMs: Long = 1000L,
+    val chatTranslatorEnabled: Boolean = true,
+    val chatLangPair: ChatLangPair = ChatLangPair.VI_ZH
 )
