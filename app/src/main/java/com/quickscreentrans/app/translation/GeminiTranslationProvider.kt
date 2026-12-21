@@ -237,7 +237,8 @@ class GeminiTranslationProvider {
         text: String,
         sourceLang: String,
         targetLang: String,
-        model: String = DEFAULT_GEMINI_MODEL
+        model: String = DEFAULT_GEMINI_MODEL,
+        chatContext: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
         val trimmedKey = apiKey.trim()
         if (trimmedKey.isEmpty()) {
@@ -247,21 +248,40 @@ class GeminiTranslationProvider {
         }
 
         val srcName = SupportedLanguages.displayName(sourceLang)
-        val dstName = SupportedLanguages.displayName(targetLang)
-        val extraHint = if (targetLang == "zh") {
-            "Dùng tiếng Trung Giản thể tự nhiên, lịch sự đúng ngữ cảnh nhắn tin hằng ngày hoặc hỏi shop Taobao/得物/1688."
+        val dstName = if (targetLang == "zh") {
+            "Tiếng Trung giản thể"
         } else {
-            "Giữ giọng văn giao tiếp tự nhiên, lịch sự và ngắn gọn như người bản xứ."
+            "Tiếng ${SupportedLanguages.displayName(targetLang)}"
         }
 
-        val prompt = """
-            Hãy dịch tin nhắn sau từ tiếng $srcName sang tiếng $dstName.
-            $extraHint
-            Chỉ trả về đúng câu bản dịch để gửi ngay, KHÔNG giải thích, KHÔNG đặt trong dấu ngoặc kép.
+        val prompt = if (chatContext.isNotBlank()) {
+            """
+                Bạn là trợ lý dịch tin nhắn giao tiếp thực tế (nhất là mua bán, hỏi hàng).
+                Dưới đây là ngữ cảnh các tin nhắn ngay phía trên để bạn hiểu đúng ý định, xưng hô và thuật ngữ (size, màu, giá, ship...).
+                Hãy CHỈ DỊCH câu trả lời của tôi từ tiếng $srcName sang $dstName sao cho tự nhiên, lịch sự, đúng ngữ cảnh.
+                Chỉ trả về duy nhất câu đã dịch, không giải thích, không thêm dấu ngoặc kép.
 
-            Tin nhắn gốc:
-            $text
-        """.trimIndent()
+                [NGỮ CẢNH HỘI THOẠI PHÍA TRÊN - CHỈ ĐỂ THAM KHẢO, KHÔNG DỊCH PHẦN NÀY]:
+                $chatContext
+
+                [CÂU TRẢ LỜI CỦA TÔI CẦN DỊCH]:
+                $text
+            """.trimIndent()
+        } else {
+            val extraHint = if (targetLang == "zh") {
+                "Dùng tiếng Trung Giản thể tự nhiên, lịch sự đúng ngữ cảnh nhắn tin hằng ngày hoặc hỏi shop Taobao/得物/1688."
+            } else {
+                "Giữ giọng văn giao tiếp tự nhiên, lịch sự và ngắn gọn như người bản xứ."
+            }
+            """
+                Hãy dịch tin nhắn sau từ tiếng $srcName sang $dstName.
+                $extraHint
+                Chỉ trả về đúng câu bản dịch để gửi ngay, KHÔNG giải thích, KHÔNG đặt trong dấu ngoặc kép.
+
+                Tin nhắn gốc:
+                $text
+            """.trimIndent()
+        }
 
         runCatching {
             val parts = JSONArray().put(JSONObject().put("text", prompt))

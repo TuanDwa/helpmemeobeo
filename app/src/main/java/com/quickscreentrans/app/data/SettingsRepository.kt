@@ -26,6 +26,7 @@ class SettingsRepository(private val context: Context) {
         val DEFAULT_MODE = stringPreferencesKey("default_mode")
         val CAPTURE_DELAY_MS = longPreferencesKey("capture_delay_ms")
         val CHAT_TRANSLATOR_ENABLED = booleanPreferencesKey("chat_translator_enabled")
+        val CHAT_CONTEXT_ENABLED = booleanPreferencesKey("chat_context_enabled")
         val CHAT_LANG_PAIR = stringPreferencesKey("chat_lang_pair")
     }
 
@@ -53,6 +54,7 @@ class SettingsRepository(private val context: Context) {
             defaultMode = mode,
             captureDelayMs = (prefs[Keys.CAPTURE_DELAY_MS] ?: 1000L).coerceIn(400L, 1500L),
             chatTranslatorEnabled = prefs[Keys.CHAT_TRANSLATOR_ENABLED] ?: true,
+            chatContextEnabled = prefs[Keys.CHAT_CONTEXT_ENABLED] ?: true,
             chatLangPair = chatPair
         )
     }
@@ -90,6 +92,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun updateChatTranslatorEnabled(enabled: Boolean) {
         context.settingsDataStore.edit { it[Keys.CHAT_TRANSLATOR_ENABLED] = enabled }
+    }
+
+    suspend fun updateChatContextEnabled(enabled: Boolean) {
+        context.settingsDataStore.edit { it[Keys.CHAT_CONTEXT_ENABLED] = enabled }
     }
 
     suspend fun updateChatLangPair(pair: ChatLangPair) {

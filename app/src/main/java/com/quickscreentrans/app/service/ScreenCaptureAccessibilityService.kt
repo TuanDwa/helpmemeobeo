@@ -203,11 +203,26 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
         app.chatOverlayController.setLoading(true)
         serviceScope.launch {
             val settings = app.settingsRepository.getCurrentSettings()
+            // Chỉ đọc ngữ cảnh hội thoại phía trên khi đang ở chế độ AI và công tắc đang Bật
+            val chatContext = if (mode == TranslationMode.DEEP_GEMINI && settings.chatContextEnabled) {
+                runCatching {
+                    extractChatContextAbove(
+                        root = rootInActiveWindow,
+                        focusedInput = focusedNode,
+                        statusBarHeightPx = app.overlayController.getStatusBarHeightPx(),
+                        currentInputText = rawText
+                    )
+                }.getOrDefault("")
+            } else {
+                ""
+            }
+
             val result = app.translationEngine.translateChatInput(
                 text = rawText,
                 pair = pair,
                 mode = mode,
-                settings = settings
+                settings = settings,
+                chatContext = chatContext
             )
             app.chatOverlayController.setLoading(false)
 
@@ -291,6 +306,85 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
             pkg.contains("gboard", ignoreCase = true) ||
             pkg.contains("sogou", ignoreCase = true) ||
             pkg.contains("baidu.input", ignoreCase = true)
+    }
+
+    /**
+     * Duyệt cây AccessibilityNodeInfo (giới hạn 250 node) để gom 5–10 đoạn tin nhắn hiển thị
+     * phía trên ô EditText đang gõ, loại trừ Status Bar, header app, giờ giấc và thanh công cụ nổi.
+     */
+    private fun extractChatContextAbove(
+        root: AccessibilityNodeInfo?,
+        focusedInput: AccessibilityNodeInfo,
+        statusBarHeightPx: Int,
+        currentInputText: String
+    ): String {
+        if (root == null) return ""
+
+        val inputRect = Rect()
+        focusedInput.getBoundsInScreen(inputRect)
+        if (inputRect.top <= statusBarHeightPx) return ""
+
+        val headerMarginPx = (52f * resources.displayMetrics.density).toInt()
+        val minY = statusBarHeightPx + headerMarginPx
+        val maxY = inputRect.top
+
+        data class Snippet(val top: Int, val text: String)
+
+        val collected = mutableListOf<Snippet>()
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+
+        while (queue.isNotEmpty() && visited < MAX_CONTEXT_NODES) {
+            val node = queue.removeFirst()
+            visited++
+
+            if (!node.isVisibleToUser) continue
+            if (node.packageName?.toString() == packageName) continue
+
+            val childCount = node.childCount
+            if (!node.isEditable && !node.isPassword && !node.isShowingHintText) {
+                val raw = node.text?.toString()?.trim().orEmpty()
+                if (raw.isNotEmpty() && raw != currentInputText && !isContextNoise(raw)) {
+                    val rect = Rect()
+                    node.getBoundsInScreen(rect)
+                    if (!rect.isEmpty && rect.bottom > minY && rect.top < maxY && rect.centerY() < maxY) {
+                        collected.add(Snippet(rect.top, raw))
+                    }
+                }
+            }
+
+            for (i in 0 until childCount) {
+                node.getChild(i)?.let { queue.add(it) }
+            }
+        }
+
+        if (collected.isEmpty()) return ""
+
+        val deduped = mutableListOf<String>()
+        for (item in collected.sortedBy { it.top }) {
+            val clean = item.text.replace(Regex("\\s+"), " ").trim()
+            if (clean.isEmpty()) continue
+            if (deduped.lastOrNull() != clean) {
+                deduped.add(clean)
+            }
+        }
+
+        val recentLines = deduped.takeLast(MAX_CONTEXT_LINES)
+        val joined = recentLines.joinToString("\n")
+        return if (joined.length > MAX_CONTEXT_CHARS) {
+            joined.takeLast(MAX_CONTEXT_CHARS)
+        } else {
+            joined
+        }
+    }
+
+    private fun isContextNoise(text: String): Boolean {
+        val clean = text.trim()
+        if (clean.length < 2) return true
+        if (TIMESTAMP_REGEX.matches(clean)) return true
+        val lower = clean.lowercase()
+        return NOISE_DATE_LABELS.contains(lower)
     }
 
     private suspend fun captureAndTranslateInternal(
@@ -431,6 +525,11 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     companion object {
         private const val SCROLL_DEBOUNCE_MS = 500L
         private const val MIN_SCREENSHOT_INTERVAL_MS = 1050L
+        private const val MAX_CONTEXT_NODES = 250
+        private const val MAX_CONTEXT_LINES = 10
+        private const val MAX_CONTEXT_CHARS = 750
+        private val TIMESTAMP_REGEX = Regex("^\\d{1,2}:\\d{2}(\\s?[AaPp][Mm])?$|^\\d{1,4}[/-]\\d{1,2}([/-]\\d{1,4})?$")
+        private val NOISE_DATE_LABELS = setOf("hôm qua", "hôm nay", "昨天", "今天", "前天", "yesterday", "today")
 
         @Volatile
         private var activeRef: WeakReference<ScreenCaptureAccessibilityService>? = null

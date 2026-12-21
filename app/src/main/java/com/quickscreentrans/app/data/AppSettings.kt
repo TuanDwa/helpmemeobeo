@@ -61,5 +61,6 @@ data class AppSettings(
     val defaultMode: TranslationMode = TranslationMode.FAST_MLKIT,
     val captureDelayMs: Long = 1000L,
     val chatTranslatorEnabled: Boolean = true,
+    val chatContextEnabled: Boolean = true,
     val chatLangPair: ChatLangPair = ChatLangPair.VI_ZH
 )

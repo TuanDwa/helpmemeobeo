@@ -365,6 +365,35 @@ private fun MainScreen(app: QuickScreenTransApp) {
                         }
                     )
                 }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Đọc ngữ cảnh chat khi dịch AI",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Gửi kèm vài tin nhắn phía trên để AI hiểu xưng hô, size, màu, giá (tắt khi nhắn riêng tư)",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Switch(
+                        checked = settings.chatContextEnabled,
+                        enabled = settings.chatTranslatorEnabled,
+                        onCheckedChange = { enabled ->
+                            scope.launch {
+                                app.settingsRepository.updateChatContextEnabled(enabled)
+                            }
+                        }
+                    )
+                }
             }
 
             // 3. Gói dịch Offline ML Kit

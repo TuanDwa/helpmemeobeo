@@ -71,7 +71,8 @@ class TranslationEngine(
         text: String,
         pair: ChatLangPair,
         mode: TranslationMode,
-        settings: AppSettings
+        settings: AppSettings,
+        chatContext: String = ""
     ): Result<Pair<String, String>> {
         val clean = text.trim()
         if (clean.isEmpty()) {
@@ -86,7 +87,8 @@ class TranslationEngine(
                 text = clean,
                 sourceLang = sourceLang,
                 targetLang = targetLang,
-                model = settings.geminiModel
+                model = settings.geminiModel,
+                chatContext = chatContext
             ).map { translated -> targetLang to translated }
         } else {
             runCatching {
