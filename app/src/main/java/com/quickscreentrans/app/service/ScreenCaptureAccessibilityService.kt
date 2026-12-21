@@ -1,14 +1,17 @@
 package com.quickscreentrans.app.service
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Path
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.util.Log
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -55,9 +58,18 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         activeRef = WeakReference(this)
+        KeepAliveForegroundService.start(this)
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+        try {
+            handleAccessibilityEventSafe(event)
+        } catch (err: Throwable) {
+            Log.e(TAG, "Lỗi xử lý AccessibilityEvent", err)
+        }
+    }
+
+    private fun handleAccessibilityEventSafe(event: AccessibilityEvent?) {
         if (event == null) return
         val pkg = event.packageName?.toString() ?: return
 
@@ -227,8 +239,19 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
             app.chatOverlayController.setLoading(false)
 
             result.fold(
-                onSuccess = { (targetLang, translated) ->
+                onSuccess = { chatRes ->
+                    val targetLang = chatRes.targetLang
+                    val translated = chatRes.translatedText
                     lastEditableText = translated
+
+                    if (chatRes.usedFallbackFast) {
+                        Toast.makeText(
+                            this@ScreenCaptureAccessibilityService,
+                            "AI đang bận, tạm dùng dịch Nhanh",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+
                     val args = Bundle().apply {
                         putCharSequence(
                             AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
@@ -280,11 +303,75 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         cancelPendingInternal()
+        KeepAliveForegroundService.stop(this)
         if (activeRef?.get() === this) {
             activeRef = null
         }
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    /**
+     * Tạm bật FLAG_NOT_TOUCHABLE trên các hộp chữ dịch và phát lại thao tác chạm/cuộn
+     * xuyên thẳng xuống ứng dụng bên dưới (Taobao, Zalo, WeChat...).
+     */
+    private fun dispatchPassThroughGesture(
+        startX: Float,
+        startY: Float,
+        endX: Float,
+        endY: Float,
+        durationMs: Long
+    ) {
+        val app = application as? QuickScreenTransApp ?: return
+        val safeDuration = durationMs.coerceIn(40L, 320L)
+
+        app.overlayController.setBoxesTouchable(false)
+
+        val restored = java.util.concurrent.atomic.AtomicBoolean(false)
+        val restoreBoxes = {
+            if (restored.compareAndSet(false, true)) {
+                app.overlayController.setBoxesTouchable(true)
+            }
+        }
+
+        // Bảo hiểm khôi phục touchable nếu hệ thống bỏ qua callback
+        serviceScope.launch {
+            delay(safeDuration + 180L)
+            restoreBoxes()
+        }
+
+        serviceScope.launch {
+            delay(18L)
+            runCatching {
+                val path = Path().apply {
+                    moveTo(startX, startY)
+                    if (kotlin.math.hypot((endX - startX).toDouble(), (endY - startY).toDouble()) > 4.0) {
+                        lineTo(endX, endY)
+                    }
+                }
+                val stroke = GestureDescription.StrokeDescription(path, 0L, safeDuration)
+                val gesture = GestureDescription.Builder().addStroke(stroke).build()
+                val dispatched = dispatchGesture(
+                    gesture,
+                    object : GestureResultCallback() {
+                        override fun onCompleted(gestureDescription: GestureDescription?) {
+                            restoreBoxes()
+                        }
+
+                        override fun onCancelled(gestureDescription: GestureDescription?) {
+                            restoreBoxes()
+                        }
+                    },
+                    null
+                )
+                if (!dispatched) {
+                    restoreBoxes()
+                }
+            }.onFailure { err ->
+                Log.e(TAG, "Lỗi dispatchPassThroughGesture", err)
+                restoreBoxes()
+            }
+        }
     }
 
     fun captureAndTranslate() {
@@ -430,99 +517,133 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
         val myGeneration = ++captureGeneration
         val effectiveMode = forceMode ?: settings.defaultMode
 
-        takeScreenshot(
-            Display.DEFAULT_DISPLAY,
-            mainExecutor,
-            object : TakeScreenshotCallback {
-                override fun onSuccess(screenshot: ScreenshotResult) {
-                    if (wasChatShowing && isAutoScroll) {
-                        app.chatOverlayController.setTemporarilyHidden(false)
-                    }
-                    if (myGeneration != captureGeneration) {
-                        screenshot.hardwareBuffer.close()
-                        if (isAutoScroll) app.overlayController.setPillVisible(true)
-                        return
-                    }
+        try {
+            takeScreenshot(
+                Display.DEFAULT_DISPLAY,
+                mainExecutor,
+                object : TakeScreenshotCallback {
+                    override fun onSuccess(screenshot: ScreenshotResult) {
+                        if (wasChatShowing && isAutoScroll) {
+                            app.chatOverlayController.setTemporarilyHidden(false)
+                        }
+                        if (myGeneration != captureGeneration) {
+                            runCatching { screenshot.hardwareBuffer.close() }
+                            if (isAutoScroll) app.overlayController.setPillVisible(true)
+                            return
+                        }
 
-                    val hardwareBuffer = screenshot.hardwareBuffer
-                    val softwareBitmap = try {
-                        val wrapped = Bitmap.wrapHardwareBuffer(
-                            hardwareBuffer,
-                            screenshot.colorSpace
+                        val hardwareBuffer = screenshot.hardwareBuffer
+                        val softwareBitmap = try {
+                            val wrapped = Bitmap.wrapHardwareBuffer(
+                                hardwareBuffer,
+                                screenshot.colorSpace
+                            )
+                            val copied = wrapped?.copy(Bitmap.Config.ARGB_8888, false)
+                            wrapped?.recycle()
+                            copied
+                        } catch (err: Throwable) {
+                            Log.e(TAG, "Lỗi giải mã HardwareBuffer", err)
+                            null
+                        } finally {
+                            runCatching { hardwareBuffer.close() }
+                        }
+
+                        if (softwareBitmap == null) {
+                            if (isAutoScroll) {
+                                app.overlayController.setPillVisible(true)
+                            } else {
+                                Toast.makeText(
+                                    this@ScreenCaptureAccessibilityService,
+                                    "Không thể giải mã ảnh chụp màn hình.",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                            return
+                        }
+
+                        app.overlayController.showLoading(
+                            mode = effectiveMode,
+                            statusMessage = if (effectiveMode == TranslationMode.DEEP_GEMINI) {
+                                "Đang gửi ảnh lên Gemini AI..."
+                            } else {
+                                "Đang nhận diện chữ & dịch offline..."
+                            }
                         )
-                        val copied = wrapped?.copy(Bitmap.Config.ARGB_8888, false)
-                        wrapped?.recycle()
-                        copied
-                    } catch (_: Throwable) {
-                        null
-                    } finally {
-                        hardwareBuffer.close()
+
+                        serviceScope.launch {
+                            try {
+                                val result = app.translationEngine.translateNewCapture(
+                                    bitmap = softwareBitmap,
+                                    settings = settings,
+                                    excludeTopPx = topExclusionPx,
+                                    excludeRect = pillExclusion,
+                                    forceMode = forceMode
+                                )
+                                if (myGeneration == captureGeneration && app.overlayController.isShowing()) {
+                                    app.overlayController.showResult(result)
+                                }
+                            } catch (err: Throwable) {
+                                Log.e(TAG, "Lỗi luồng dịch ảnh chụp màn hình", err)
+                                runCatching {
+                                    if (!softwareBitmap.isRecycled) softwareBitmap.recycle()
+                                }
+                                if (isAutoScroll) {
+                                    app.overlayController.setPillVisible(true)
+                                } else {
+                                    Toast.makeText(
+                                        this@ScreenCaptureAccessibilityService,
+                                        "Lỗi dịch màn hình: ${err.localizedMessage ?: "Không rõ nguyên nhân"}",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                            }
+                        }
                     }
 
-                    if (softwareBitmap == null) {
+                    override fun onFailure(errorCode: Int) {
+                        if (wasChatShowing && isAutoScroll) {
+                            app.chatOverlayController.setTemporarilyHidden(false)
+                        }
                         if (isAutoScroll) {
                             app.overlayController.setPillVisible(true)
-                        } else {
-                            Toast.makeText(
-                                this@ScreenCaptureAccessibilityService,
-                                "Không thể giải mã ảnh chụp màn hình.",
-                                Toast.LENGTH_SHORT
-                            ).show()
+                            return
                         }
-                        return
-                    }
-
-                    app.overlayController.showLoading(
-                        mode = effectiveMode,
-                        statusMessage = if (effectiveMode == TranslationMode.DEEP_GEMINI) {
-                            "Đang gửi ảnh lên Gemini AI..."
-                        } else {
-                            "Đang nhận diện chữ & dịch offline..."
+                        val reason = when (errorCode) {
+                            ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT ->
+                                "Chụp quá nhanh, vui lòng chờ 1 giây rồi thử lại."
+                            ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS ->
+                                "Chưa bật quyền chụp màn hình cho Trợ năng."
+                            ERROR_TAKE_SCREENSHOT_SECURE_WINDOW ->
+                                "Ứng dụng hiện tại chặn chụp màn hình (FLAG_SECURE)."
+                            else -> "Không thể chụp màn hình (mã lỗi $errorCode)."
                         }
-                    )
-
-                    serviceScope.launch {
-                        val result = app.translationEngine.translateNewCapture(
-                            bitmap = softwareBitmap,
-                            settings = settings,
-                            excludeTopPx = topExclusionPx,
-                            excludeRect = pillExclusion,
-                            forceMode = forceMode
-                        )
-                        if (myGeneration == captureGeneration && app.overlayController.isShowing()) {
-                            app.overlayController.showResult(result)
-                        }
+                        Toast.makeText(
+                            this@ScreenCaptureAccessibilityService,
+                            reason,
+                            Toast.LENGTH_SHORT
+                        ).show()
                     }
                 }
-
-                override fun onFailure(errorCode: Int) {
-                    if (wasChatShowing && isAutoScroll) {
-                        app.chatOverlayController.setTemporarilyHidden(false)
-                    }
-                    if (isAutoScroll) {
-                        app.overlayController.setPillVisible(true)
-                        return
-                    }
-                    val reason = when (errorCode) {
-                        ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT ->
-                            "Chụp quá nhanh, vui lòng chờ 1 giây rồi thử lại."
-                        ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS ->
-                            "Chưa bật quyền chụp màn hình cho Trợ năng."
-                        ERROR_TAKE_SCREENSHOT_SECURE_WINDOW ->
-                            "Ứng dụng hiện tại chặn chụp màn hình (FLAG_SECURE)."
-                        else -> "Không thể chụp màn hình (mã lỗi $errorCode)."
-                    }
-                    Toast.makeText(
-                        this@ScreenCaptureAccessibilityService,
-                        reason,
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
+            )
+        } catch (err: Throwable) {
+            Log.e(TAG, "Lỗi gọi takeScreenshot", err)
+            if (wasChatShowing && isAutoScroll) {
+                app.chatOverlayController.setTemporarilyHidden(false)
             }
-        )
+            if (isAutoScroll) {
+                app.overlayController.setPillVisible(true)
+            } else {
+                Toast.makeText(
+                    this@ScreenCaptureAccessibilityService,
+                    "Không thể chụp màn hình: ${err.localizedMessage ?: "Lỗi hệ thống"}",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
     }
 
     companion object {
+        private const val TAG = "QstAccessibility"
         private const val SCROLL_DEBOUNCE_MS = 500L
         private const val MIN_SCREENSHOT_INTERVAL_MS = 1050L
         private const val MAX_CONTEXT_NODES = 250
@@ -553,6 +674,16 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
 
         fun cancelPendingAutoScroll() {
             activeRef?.get()?.cancelPendingInternal()
+        }
+
+        fun requestPassThroughGesture(
+            startX: Float,
+            startY: Float,
+            endX: Float,
+            endY: Float,
+            durationMs: Long
+        ) {
+            activeRef?.get()?.dispatchPassThroughGesture(startX, startY, endX, endY, durationMs)
         }
     }
 }

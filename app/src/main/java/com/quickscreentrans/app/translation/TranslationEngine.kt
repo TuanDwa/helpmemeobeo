@@ -3,13 +3,16 @@ package com.quickscreentrans.app.translation
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.SystemClock
+import android.util.Log
 import com.quickscreentrans.app.data.AppSettings
 import com.quickscreentrans.app.data.ChatLangPair
 import com.quickscreentrans.app.data.TranslationMode
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 /**
- * Điều phối dịch thuật In-Place (Cách A) và lưu cache phiên chụp gần nhất để chuyển đổi
- * tức thì giữa [Nhanh - ML Kit] và [Sâu - Gemini AI] ngay trên thanh Floating Pill.
+ * Điều phối dịch thuật In-Place (Cách A) + chống tràn RAM (recycle Bitmap ngay sau khi OCR/nén JPEG)
+ * + tự động fallback về dịch Nhanh (ML Kit offline) khi Gemini API báo lỗi 503/429 hoặc mất mạng.
  */
 class TranslationEngine(
     private val mlKitProvider: MlKitTranslationProvider = MlKitTranslationProvider(),
@@ -26,18 +29,71 @@ class TranslationEngine(
         excludeRect: Rect? = null,
         forceMode: TranslationMode? = null
     ): TranslationResult {
+        val startMs = SystemClock.elapsedRealtime()
+        val effectiveMode = forceMode ?: settings.defaultMode
+
         val session = CaptureSession(
-            bitmap = bitmap,
             sourceWidth = bitmap.width,
             sourceHeight = bitmap.height
         )
+
+        var ocrError: Throwable? = null
+        try {
+            // 1. Trích xuất OCR ngay trên Bitmap
+            runCatching {
+                val blocks = mlKitProvider.extractBlocks(
+                    bitmap = bitmap,
+                    excludeTopPx = excludeTopPx,
+                    excludeRect = excludeRect
+                )
+                session.ocrBlocks = blocks
+                session.ocrText = blocks.joinToString("\n") { it.text }
+                if (session.ocrText.isNotBlank()) {
+                    session.detectedSourceLang =
+                        mlKitProvider.detectLanguage(session.ocrText, settings.sourceLang)
+                }
+            }.onFailure { err ->
+                ocrError = err
+                Log.e(TAG, "Lỗi OCR ML Kit", err)
+            }
+
+            // 2. Nén nhẹ sang JPEG Base64 (không giữ Bitmap thô >10MB trong RAM!)
+            // Chỉ cần nén khi user đang ở chế độ AI hoặc có API Key để chuyển nhanh sang AI
+            if (effectiveMode == TranslationMode.DEEP_GEMINI || settings.geminiApiKey.isNotBlank()) {
+                withContext(Dispatchers.Default) {
+                    runCatching {
+                        session.compressedJpegBase64 = geminiProvider.encodeBitmapToBase64Jpeg(bitmap)
+                    }.onFailure { err ->
+                        Log.e(TAG, "Lỗi nén ảnh JPEG cho Gemini", err)
+                    }
+                }
+            }
+        } finally {
+            // 3. Giải phóng bộ nhớ Bitmap NGAY LẬP TỨC sau khi OCR/nén xong
+            runCatching {
+                if (!bitmap.isRecycled) {
+                    bitmap.recycle()
+                }
+            }
+        }
+
         replaceSession(session)
-        return executeTranslation(
-            mode = forceMode ?: settings.defaultMode,
-            settings = settings,
-            excludeTopPx = excludeTopPx,
-            excludeRect = excludeRect
-        )
+
+        if (ocrError != null && effectiveMode == TranslationMode.FAST_MLKIT) {
+            return TranslationResult(
+                mode = effectiveMode,
+                detectedSourceLang = settings.sourceLang,
+                targetLang = settings.targetLang,
+                translatedText = "Lỗi OCR ML Kit: ${ocrError?.localizedMessage ?: "Không thể nhận diện chữ."}",
+                originalText = "",
+                elapsedMs = SystemClock.elapsedRealtime() - startMs,
+                isError = true,
+                sourceWidth = session.sourceWidth,
+                sourceHeight = session.sourceHeight
+            )
+        }
+
+        return executeTranslation(mode = effectiveMode, settings = settings, startMs = startMs)
     }
 
     suspend fun retranslateLastCapture(
@@ -55,7 +111,7 @@ class TranslationEngine(
                 isError = true
             )
         }
-        return executeTranslation(mode = mode, settings = settings)
+        return executeTranslation(mode = mode, settings = settings, startMs = SystemClock.elapsedRealtime())
     }
 
     suspend fun checkOfflineModels(): OfflineModelStatus = mlKitProvider.checkDownloadedModels()
@@ -65,7 +121,7 @@ class TranslationEngine(
 
     /**
      * Dịch tin nhắn đang gõ trong ô nhập liệu (In-Place Chat Translator) theo cặp ngôn ngữ 2 chiều.
-     * Trả về Pair(ngôn ngữ đích, bản dịch).
+     * Tự động fallback về ML Kit offline nếu Gemini quá tải (503 / 429) sau 2 lần retry.
      */
     suspend fun translateChatInput(
         text: String,
@@ -73,7 +129,7 @@ class TranslationEngine(
         mode: TranslationMode,
         settings: AppSettings,
         chatContext: String = ""
-    ): Result<Pair<String, String>> {
+    ): Result<ChatTranslateResult> {
         val clean = text.trim()
         if (clean.isEmpty()) {
             return Result.failure(IllegalArgumentException("Ô nhập liệu đang trống."))
@@ -81,27 +137,53 @@ class TranslationEngine(
 
         val (sourceLang, targetLang) = resolveChatDirection(clean, pair)
 
-        return if (mode == TranslationMode.DEEP_GEMINI) {
-            geminiProvider.translateChatMessage(
+        if (mode == TranslationMode.DEEP_GEMINI) {
+            val aiResult = geminiProvider.translateChatMessage(
                 apiKey = settings.geminiApiKey,
                 text = clean,
                 sourceLang = sourceLang,
                 targetLang = targetLang,
                 model = settings.geminiModel,
                 chatContext = chatContext
-            ).map { translated -> targetLang to translated }
-        } else {
-            runCatching {
-                val translated = mlKitProvider.translateText(
-                    text = clean,
-                    sourceLang = sourceLang,
-                    targetLang = targetLang
-                ).trim()
-                if (translated.isEmpty()) {
-                    throw IllegalStateException("Không nhận được bản dịch ML Kit.")
+            )
+            if (aiResult.isSuccess) {
+                return aiResult.map { translated ->
+                    ChatTranslateResult(targetLang = targetLang, translatedText = translated)
                 }
-                targetLang to translated
             }
+
+            val err = aiResult.exceptionOrNull()
+            if (err is GeminiBusyException) {
+                Log.w(TAG, "Gemini chat quá tải (${err.statusCode}), fallback về ML Kit Nhanh")
+                return runCatching {
+                    val fastTranslated = mlKitProvider.translateText(
+                        text = clean,
+                        sourceLang = sourceLang,
+                        targetLang = targetLang
+                    ).trim()
+                    if (fastTranslated.isEmpty()) {
+                        throw IllegalStateException("Không nhận được bản dịch ML Kit dự phòng.")
+                    }
+                    ChatTranslateResult(
+                        targetLang = targetLang,
+                        translatedText = fastTranslated,
+                        usedFallbackFast = true
+                    )
+                }
+            }
+            return Result.failure(err ?: IllegalStateException("Lỗi dịch Gemini AI."))
+        }
+
+        return runCatching {
+            val translated = mlKitProvider.translateText(
+                text = clean,
+                sourceLang = sourceLang,
+                targetLang = targetLang
+            ).trim()
+            if (translated.isEmpty()) {
+                throw IllegalStateException("Không nhận được bản dịch ML Kit.")
+            }
+            ChatTranslateResult(targetLang = targetLang, translatedText = translated)
         }
     }
 
@@ -128,8 +210,7 @@ class TranslationEngine(
     private suspend fun executeTranslation(
         mode: TranslationMode,
         settings: AppSettings,
-        excludeTopPx: Int = 0,
-        excludeRect: Rect? = null
+        startMs: Long
     ): TranslationResult {
         val session = lastSession ?: return TranslationResult(
             mode = mode,
@@ -141,100 +222,16 @@ class TranslationEngine(
             isError = true
         )
 
-        val startMs = SystemClock.elapsedRealtime()
-
-        // Luôn trích xuất tọa độ OCR một lần cho cả 2 chế độ và báo lỗi rõ nếu OCR gặp sự cố
-        if (session.ocrBlocks.isEmpty() && session.bitmap != null && !session.bitmap.isRecycled) {
-            val ocrAttempt = runCatching {
-                val blocks = mlKitProvider.extractBlocks(
-                    bitmap = session.bitmap,
-                    excludeTopPx = excludeTopPx,
-                    excludeRect = excludeRect
-                )
-                session.ocrBlocks = blocks
-                session.ocrText = blocks.joinToString("\n") { it.text }
-                if (session.ocrText.isNotBlank()) {
-                    session.detectedSourceLang =
-                        mlKitProvider.detectLanguage(session.ocrText, settings.sourceLang)
-                }
-            }
-            ocrAttempt.onFailure { err ->
-                if (mode == TranslationMode.FAST_MLKIT) {
-                    return TranslationResult(
-                        mode = mode,
-                        detectedSourceLang = settings.sourceLang,
-                        targetLang = settings.targetLang,
-                        translatedText = "Lỗi OCR ML Kit: ${err.localizedMessage ?: "Không thể nhận diện chữ."}",
-                        originalText = "",
-                        elapsedMs = SystemClock.elapsedRealtime() - startMs,
-                        isError = true,
-                        sourceWidth = session.sourceWidth,
-                        sourceHeight = session.sourceHeight
-                    )
-                }
-            }
-        }
-
         if (mode == TranslationMode.FAST_MLKIT) {
-            return runCatching {
-                if (session.ocrBlocks.isEmpty()) {
-                    return TranslationResult(
-                        mode = mode,
-                        detectedSourceLang = settings.sourceLang,
-                        targetLang = settings.targetLang,
-                        translatedText = "Không phát hiện chữ rõ ràng trên màn hình. Thử tăng độ trễ chụp hoặc bấm [Sâu AI].",
-                        originalText = "",
-                        elapsedMs = SystemClock.elapsedRealtime() - startMs,
-                        isError = true,
-                        sourceWidth = session.sourceWidth,
-                        sourceHeight = session.sourceHeight
-                    )
-                }
-
-                // Nếu nguồn là "auto", chuyển "auto" xuống provider để tự nhận diện theo từng block (Trung / Anh / số)
-                val sourceForBlocks = if (settings.sourceLang == "auto") {
-                    "auto"
-                } else {
-                    session.detectedSourceLang.ifBlank { settings.sourceLang }
-                }
-
-                val translatedBlocks = mlKitProvider.translateBlocks(
-                    blocks = session.ocrBlocks,
-                    sourceLang = sourceForBlocks,
-                    targetLang = settings.targetLang
-                )
-                val joined = translatedBlocks.joinToString("\n") { it.translatedText }
-
-                TranslationResult(
-                    mode = mode,
-                    detectedSourceLang = session.detectedSourceLang.ifBlank { settings.sourceLang },
-                    targetLang = settings.targetLang,
-                    translatedText = joined,
-                    originalText = session.ocrText,
-                    elapsedMs = SystemClock.elapsedRealtime() - startMs,
-                    blocks = translatedBlocks,
-                    sourceWidth = session.sourceWidth,
-                    sourceHeight = session.sourceHeight
-                )
-            }.getOrElse { err ->
-                TranslationResult(
-                    mode = mode,
-                    detectedSourceLang = session.detectedSourceLang,
-                    targetLang = settings.targetLang,
-                    translatedText = "Lỗi dịch ML Kit: ${err.localizedMessage ?: "Không rõ nguyên nhân"}.",
-                    originalText = session.ocrText,
-                    elapsedMs = SystemClock.elapsedRealtime() - startMs,
-                    isError = true,
-                    sourceWidth = session.sourceWidth,
-                    sourceHeight = session.sourceHeight
-                )
-            }
+            return runFastMlKit(session, settings, startMs, usedFallbackFast = false)
         }
 
-        // Chế độ Dịch sâu - Gemini AI (dịch lại đúng từng khối tọa độ OCR theo ngữ cảnh Taobao/得物)
+        // Chế độ Dịch sâu - Gemini AI (có retry 2 lần khi 503/429 & fallback ML Kit Nhanh)
         val geminiResult = geminiProvider.translateBlocksDeep(
             apiKey = settings.geminiApiKey,
-            bitmap = session.bitmap,
+            jpegBase64 = session.compressedJpegBase64,
+            sourceWidth = session.sourceWidth,
+            sourceHeight = session.sourceHeight,
             blocks = session.ocrBlocks,
             sourceLang = settings.sourceLang,
             targetLang = settings.targetLang,
@@ -258,6 +255,10 @@ class TranslationEngine(
                 )
             },
             onFailure = { err ->
+                if (err is GeminiBusyException && session.ocrBlocks.isNotEmpty()) {
+                    Log.w(TAG, "Gemini quá tải (${err.statusCode}), tự động fallback sang dịch Nhanh ML Kit")
+                    return runFastMlKit(session, settings, startMs, usedFallbackFast = true)
+                }
                 TranslationResult(
                     mode = mode,
                     detectedSourceLang = session.detectedSourceLang,
@@ -273,10 +274,78 @@ class TranslationEngine(
         )
     }
 
+    private suspend fun runFastMlKit(
+        session: CaptureSession,
+        settings: AppSettings,
+        startMs: Long,
+        usedFallbackFast: Boolean
+    ): TranslationResult {
+        return runCatching {
+            if (session.ocrBlocks.isEmpty()) {
+                return TranslationResult(
+                    mode = TranslationMode.FAST_MLKIT,
+                    detectedSourceLang = settings.sourceLang,
+                    targetLang = settings.targetLang,
+                    translatedText = "Không phát hiện chữ rõ ràng trên màn hình. Thử tăng độ trễ chụp hoặc bấm [AI].",
+                    originalText = "",
+                    elapsedMs = SystemClock.elapsedRealtime() - startMs,
+                    isError = true,
+                    sourceWidth = session.sourceWidth,
+                    sourceHeight = session.sourceHeight,
+                    usedFallbackFast = usedFallbackFast
+                )
+            }
+
+            val sourceForBlocks = if (settings.sourceLang == "auto") {
+                "auto"
+            } else {
+                session.detectedSourceLang.ifBlank { settings.sourceLang }
+            }
+
+            val translatedBlocks = mlKitProvider.translateBlocks(
+                blocks = session.ocrBlocks,
+                sourceLang = sourceForBlocks,
+                targetLang = settings.targetLang
+            )
+            val joined = translatedBlocks.joinToString("\n") { it.translatedText }
+
+            TranslationResult(
+                mode = TranslationMode.FAST_MLKIT,
+                detectedSourceLang = session.detectedSourceLang.ifBlank { settings.sourceLang },
+                targetLang = settings.targetLang,
+                translatedText = joined,
+                originalText = session.ocrText,
+                elapsedMs = SystemClock.elapsedRealtime() - startMs,
+                blocks = translatedBlocks,
+                sourceWidth = session.sourceWidth,
+                sourceHeight = session.sourceHeight,
+                usedFallbackFast = usedFallbackFast
+            )
+        }.getOrElse { err ->
+            Log.e(TAG, "Lỗi dịch ML Kit", err)
+            TranslationResult(
+                mode = TranslationMode.FAST_MLKIT,
+                detectedSourceLang = session.detectedSourceLang,
+                targetLang = settings.targetLang,
+                translatedText = "Lỗi dịch ML Kit: ${err.localizedMessage ?: "Không rõ nguyên nhân"}.",
+                originalText = session.ocrText,
+                elapsedMs = SystemClock.elapsedRealtime() - startMs,
+                isError = true,
+                sourceWidth = session.sourceWidth,
+                sourceHeight = session.sourceHeight,
+                usedFallbackFast = usedFallbackFast
+            )
+        }
+    }
+
     @Synchronized
     private fun replaceSession(newSession: CaptureSession) {
         val old = lastSession
         lastSession = newSession
         old?.release()
+    }
+
+    companion object {
+        private const val TAG = "TranslationEngine"
     }
 }

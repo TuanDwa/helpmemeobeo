@@ -1,6 +1,5 @@
 package com.quickscreentrans.app.translation
 
-import android.graphics.Bitmap
 import android.graphics.Rect
 import com.quickscreentrans.app.data.TranslationMode
 
@@ -29,11 +28,22 @@ data class TranslationResult(
     val isError: Boolean = false,
     val blocks: List<TranslatedBlock> = emptyList(),
     val sourceWidth: Int = 0,
-    val sourceHeight: Int = 0
+    val sourceHeight: Int = 0,
+    val usedFallbackFast: Boolean = false
 )
 
+data class ChatTranslateResult(
+    val targetLang: String,
+    val translatedText: String,
+    val usedFallbackFast: Boolean = false
+)
+
+/**
+ * Lưu phiên chụp gọn nhẹ bằng ảnh JPEG đã nén Base64 (~120KB) thay vì giữ Bitmap thô (>10MB)
+ * để tránh OutOfMemoryError khi bật chế độ cuộn/reset liên tục trên HyperOS.
+ */
 data class CaptureSession(
-    val bitmap: Bitmap?,
+    var compressedJpegBase64: String? = null,
     val sourceWidth: Int = 0,
     val sourceHeight: Int = 0,
     var ocrText: String = "",
@@ -41,9 +51,7 @@ data class CaptureSession(
     var detectedSourceLang: String = "auto"
 ) {
     fun release() {
-        if (bitmap != null && !bitmap.isRecycled) {
-            bitmap.recycle()
-        }
+        compressedJpegBase64 = null
     }
 }
 

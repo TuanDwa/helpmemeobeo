@@ -17,9 +17,13 @@ import android.provider.Settings
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowManager
@@ -46,12 +50,14 @@ class OverlayController(
     private val onSwitchMode: (TranslationMode) -> Unit,
     private val onToggleAutoScroll: (Boolean) -> Unit,
     private val onStopPause: () -> Unit,
-    private val onDismissed: () -> Unit
+    private val onDismissed: () -> Unit,
+    private val onPassThroughGesture: (Float, Float, Float, Float, Long) -> Unit
 ) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val windowManager =
         appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private val touchSlop = ViewConfiguration.get(appContext).scaledTouchSlop
 
     private var pillRoot: View? = null
     private var pillLayoutParams: WindowManager.LayoutParams? = null
@@ -130,6 +136,14 @@ class OverlayController(
                 )
             }
 
+            if (result.usedFallbackFast) {
+                Toast.makeText(
+                    appContext,
+                    "AI đang bận, tạm dùng dịch Nhanh",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+
             // Đảm bảo thanh Floating Pill luôn nằm ở lớp trên cùng (top Z-order)
             bringPillToFrontInternal()
 
@@ -148,6 +162,27 @@ class OverlayController(
     fun setPillVisible(visible: Boolean) {
         mainHandler.post {
             pillRoot?.visibility = if (visible) View.VISIBLE else View.INVISIBLE
+        }
+    }
+
+    fun setBoxesTouchable(touchable: Boolean) {
+        mainHandler.post {
+            for (v in boxViews) {
+                val lp = v.layoutParams as? WindowManager.LayoutParams ?: continue
+                val newFlags = if (touchable) {
+                    lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+                } else {
+                    lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                }
+                if (newFlags != lp.flags) {
+                    lp.flags = newFlags
+                    runCatching {
+                        windowManager.updateViewLayout(v, lp)
+                    }.onFailure { err ->
+                        Log.e(TAG, "Lỗi updateViewLayout box", err)
+                    }
+                }
+            }
         }
     }
 
@@ -471,23 +506,75 @@ class OverlayController(
                 max((bottom - top).toInt(), boxView.requiredHeightPx)
             )
 
-            boxView.isClickable = true
-            boxView.isLongClickable = true
-            boxView.setOnClickListener {
-                copyToClipboard(
-                    label = "QuickScreenTrans-VI",
-                    content = block.translatedText,
-                    toastMsg = "Đã copy: ${previewSnippet(block.translatedText)}"
-                )
+            // Chạm thường (< 500ms) hoặc kéo cuộn: chuyển tiếp xuyên thẳng xuống app bên dưới.
+            // Chỉ khi NHẤN GIỮ đủ 500ms mới rung phản hồi nhẹ và copy bản dịch vào Clipboard.
+            var downRawX = 0f
+            var downRawY = 0f
+            var lastRawX = 0f
+            var lastRawY = 0f
+            var downTimeMs = 0L
+            var longPressFired = false
+            var movedBeyondSlop = false
+
+            val longPressRunnable = Runnable {
+                if (!movedBeyondSlop) {
+                    longPressFired = true
+                    runCatching {
+                        boxView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                    }
+                    copyToClipboard(
+                        label = "QuickScreenTrans-VI",
+                        content = block.translatedText,
+                        toastMsg = "Đã copy: ${previewSnippet(block.translatedText)}"
+                    )
+                }
             }
-            boxView.setOnLongClickListener {
-                val original = block.originalText.ifBlank { block.translatedText }
-                copyToClipboard(
-                    label = "QuickScreenTrans-SRC",
-                    content = original,
-                    toastMsg = "Đã copy gốc: ${previewSnippet(original)}"
-                )
-                true
+
+            boxView.setOnTouchListener { v, event ->
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downRawX = event.rawX
+                        downRawY = event.rawY
+                        lastRawX = event.rawX
+                        lastRawY = event.rawY
+                        downTimeMs = event.downTime
+                        longPressFired = false
+                        movedBeyondSlop = false
+                        mainHandler.removeCallbacks(longPressRunnable)
+                        mainHandler.postDelayed(longPressRunnable, LONG_PRESS_COPY_MS)
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        lastRawX = event.rawX
+                        lastRawY = event.rawY
+                        val dist = kotlin.math.hypot(
+                            (lastRawX - downRawX).toDouble(),
+                            (lastRawY - downRawY).toDouble()
+                        )
+                        if (dist > touchSlop) {
+                            movedBeyondSlop = true
+                            mainHandler.removeCallbacks(longPressRunnable)
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_UP -> {
+                        mainHandler.removeCallbacks(longPressRunnable)
+                        lastRawX = event.rawX
+                        lastRawY = event.rawY
+                        val elapsed = (event.eventTime - downTimeMs).coerceAtLeast(40L)
+                        if (!longPressFired) {
+                            onPassThroughGesture(downRawX, downRawY, lastRawX, lastRawY, elapsed)
+                        } else {
+                            v.performClick()
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_CANCEL -> {
+                        mainHandler.removeCallbacks(longPressRunnable)
+                        true
+                    }
+                    else -> false
+                }
             }
 
             val params = baseOverlayLayoutParams(
@@ -501,6 +588,8 @@ class OverlayController(
             runCatching {
                 windowManager.addView(boxView, params)
                 boxViews.add(boxView)
+            }.onFailure { err ->
+                Log.e(TAG, "Lỗi addView box overlay", err)
             }
         }
     }
@@ -622,6 +711,11 @@ class OverlayController(
             value,
             appContext.resources.displayMetrics
         )
+
+    companion object {
+        private const val TAG = "OverlayController"
+        private const val LONG_PRESS_COPY_MS = 500L
+    }
 }
 
 /**

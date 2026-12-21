@@ -3,9 +3,11 @@ package com.quickscreentrans.app.translation
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.util.Base64
+import android.util.Log
 import com.quickscreentrans.app.data.DEFAULT_GEMINI_MODEL
 import com.quickscreentrans.app.data.SupportedLanguages
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -14,18 +16,29 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
+ * Ngoại lệ đánh dấu Gemini API đang quá tải / giới hạn tạm thời (503, 429 hoặc lỗi mạng)
+ * để TranslationEngine tự động chuyển về chế độ dịch Nhanh (ML Kit offline).
+ */
+class GeminiBusyException(
+    val statusCode: Int,
+    message: String
+) : IllegalStateException(message)
+
+/**
  * Dịch sâu bằng Gemini API (mặc định gemini-3.5-flash-lite, có thể đổi model ngay trong Cài đặt).
+ * Hỗ trợ tự động retry tối đa 2 lần (mỗi lần cách nhau 1.5s) khi gặp lỗi 503 / 429.
  */
 class GeminiTranslationProvider {
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(40, TimeUnit.SECONDS)
+        .readTimeout(35, TimeUnit.SECONDS)
         .writeTimeout(25, TimeUnit.SECONDS)
         .build()
 
@@ -34,9 +47,22 @@ class GeminiTranslationProvider {
         return "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent?key=$apiKey"
     }
 
+    fun encodeBitmapToBase64Jpeg(bitmap: Bitmap): String {
+        if (bitmap.isRecycled) return ""
+        val scaled = scaleBitmapIfNeeded(bitmap, maxDim = 1280)
+        val out = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, 78, out)
+        if (scaled !== bitmap) {
+            scaled.recycle()
+        }
+        return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+    }
+
     suspend fun translateBlocksDeep(
         apiKey: String,
-        bitmap: Bitmap?,
+        jpegBase64: String?,
+        sourceWidth: Int,
+        sourceHeight: Int,
         blocks: List<OcrBlock>,
         sourceLang: String,
         targetLang: String,
@@ -49,19 +75,18 @@ class GeminiTranslationProvider {
             )
         }
 
-        // Nếu ML Kit không tìm thấy khung chữ nào, dịch toàn ảnh và bọc trong 1 khung giữa màn hình
         if (blocks.isEmpty()) {
             val fallback = translateDeep(
                 apiKey = trimmedKey,
-                bitmap = bitmap,
+                jpegBase64 = jpegBase64,
                 ocrFallbackText = "",
                 sourceLang = sourceLang,
                 targetLang = targetLang,
                 model = model
             )
             return@withContext fallback.map { text ->
-                val w = if (bitmap != null && !bitmap.isRecycled) bitmap.width else 1080
-                val h = if (bitmap != null && !bitmap.isRecycled) bitmap.height else 2400
+                val w = if (sourceWidth > 0) sourceWidth else 1080
+                val h = if (sourceHeight > 0) sourceHeight else 2400
                 listOf(
                     TranslatedBlock(
                         id = 0,
@@ -105,14 +130,13 @@ class GeminiTranslationProvider {
             val parts = JSONArray()
             parts.put(JSONObject().put("text", prompt))
 
-            if (bitmap != null && !bitmap.isRecycled) {
-                val base64Jpeg = encodeBitmapToBase64Jpeg(bitmap)
+            if (!jpegBase64.isNullOrBlank()) {
                 parts.put(
                     JSONObject().put(
                         "inline_data",
                         JSONObject()
                             .put("mime_type", "image/jpeg")
-                            .put("data", base64Jpeg)
+                            .put("data", jpegBase64)
                     )
                 )
             }
@@ -127,36 +151,30 @@ class GeminiTranslationProvider {
                         .put("responseMimeType", "application/json")
                 )
 
-            val url = buildEndpointUrl(model, trimmedKey)
             val request = Request.Builder()
-                .url(url)
+                .url(buildEndpointUrl(model, trimmedKey))
                 .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
 
-            client.newCall(request).execute().use { response ->
-                val body = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    throw IllegalStateException(extractApiError(body, response.code))
-                }
-                val rawText = parseGeminiText(body)
-                val mapped = parseJsonTranslations(rawText)
-                blocks.map { block ->
-                    val translated = mapped[block.id]?.trim().orEmpty()
-                    TranslatedBlock(
-                        id = block.id,
-                        originalText = block.text,
-                        translatedText = if (translated.isNotEmpty()) translated else block.text,
-                        boundingBox = Rect(block.boundingBox),
-                        isDarkBackground = block.isDarkBackground
-                    )
-                }
+            val body = executeWithRetry(request)
+            val rawText = parseGeminiText(body)
+            val mapped = parseJsonTranslations(rawText)
+            blocks.map { block ->
+                val translated = mapped[block.id]?.trim().orEmpty()
+                TranslatedBlock(
+                    id = block.id,
+                    originalText = block.text,
+                    translatedText = if (translated.isNotEmpty()) translated else block.text,
+                    boundingBox = Rect(block.boundingBox),
+                    isDarkBackground = block.isDarkBackground
+                )
             }
         }
     }
 
     suspend fun translateDeep(
         apiKey: String,
-        bitmap: Bitmap?,
+        jpegBase64: String?,
         ocrFallbackText: String,
         sourceLang: String,
         targetLang: String,
@@ -182,14 +200,13 @@ class GeminiTranslationProvider {
             val parts = JSONArray()
             parts.put(JSONObject().put("text", systemPrompt))
 
-            if (bitmap != null && !bitmap.isRecycled) {
-                val base64Jpeg = encodeBitmapToBase64Jpeg(bitmap)
+            if (!jpegBase64.isNullOrBlank()) {
                 parts.put(
                     JSONObject().put(
                         "inline_data",
                         JSONObject()
                             .put("mime_type", "image/jpeg")
-                            .put("data", base64Jpeg)
+                            .put("data", jpegBase64)
                     )
                 )
                 if (ocrFallbackText.isNotBlank()) {
@@ -216,19 +233,13 @@ class GeminiTranslationProvider {
                     .put("maxOutputTokens", 1200)
             )
 
-            val url = buildEndpointUrl(model, trimmedKey)
             val request = Request.Builder()
-                .url(url)
+                .url(buildEndpointUrl(model, trimmedKey))
                 .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
 
-            client.newCall(request).execute().use { response ->
-                val body = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    throw IllegalStateException(extractApiError(body, response.code))
-                }
-                parseGeminiText(body)
-            }
+            val body = executeWithRetry(request)
+            parseGeminiText(body)
         }
     }
 
@@ -294,20 +305,54 @@ class GeminiTranslationProvider {
                         .put("maxOutputTokens", 400)
                 )
 
-            val url = buildEndpointUrl(model, trimmedKey)
             val request = Request.Builder()
-                .url(url)
+                .url(buildEndpointUrl(model, trimmedKey))
                 .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
 
-            client.newCall(request).execute().use { response ->
-                val body = response.body?.string().orEmpty()
-                if (!response.isSuccessful) {
-                    throw IllegalStateException(extractApiError(body, response.code))
+            val body = executeWithRetry(request)
+            parseGeminiText(body).trim().removeSurrounding("\"")
+        }
+    }
+
+    /**
+     * Gọi API có cơ chế retry tối đa 2 lần (cách nhau 1.5s) khi gặp lỗi tạm thời 503, 429 hoặc lỗi mạng.
+     */
+    private suspend fun executeWithRetry(request: Request): String {
+        var lastError: Throwable? = null
+        for (attempt in 0..MAX_RETRIES) {
+            try {
+                client.newCall(request).execute().use { response ->
+                    val body = response.body?.string().orEmpty()
+                    if (response.isSuccessful) {
+                        return body
+                    }
+                    val code = response.code
+                    val errorMsg = extractApiError(body, code)
+                    if (code == 503 || code == 429) {
+                        Log.w(TAG, "Gemini HTTP $code (attempt ${attempt + 1}/${MAX_RETRIES + 1})")
+                        lastError = GeminiBusyException(code, errorMsg)
+                        if (attempt < MAX_RETRIES) {
+                            delay(RETRY_DELAY_MS)
+                            continue
+                        }
+                        throw lastError as GeminiBusyException
+                    }
+                    throw IllegalStateException(errorMsg)
                 }
-                parseGeminiText(body).trim().removeSurrounding("\"")
+            } catch (busy: GeminiBusyException) {
+                throw busy
+            } catch (io: IOException) {
+                Log.w(TAG, "Gemini IOException (attempt ${attempt + 1}/${MAX_RETRIES + 1}): ${io.message}")
+                lastError = GeminiBusyException(0, "Lỗi kết nối mạng tới Gemini API: ${io.localizedMessage}")
+                if (attempt < MAX_RETRIES) {
+                    delay(RETRY_DELAY_MS)
+                    continue
+                }
+                throw lastError as GeminiBusyException
             }
         }
+        throw (lastError ?: GeminiBusyException(503, "Gemini API tạm thời quá tải."))
     }
 
     private fun parseJsonTranslations(rawText: String): Map<Int, String> {
@@ -340,16 +385,6 @@ class GeminiTranslationProvider {
         - Bao gồm cả chữ nằm trên banner/ảnh sản phẩm mà OCR dễ bỏ sót.
         - Trình bày theo từng dòng gọn gàng, không thêm lời chào.
     """.trimIndent()
-
-    private fun encodeBitmapToBase64Jpeg(bitmap: Bitmap): String {
-        val scaled = scaleBitmapIfNeeded(bitmap, maxDim = 1280)
-        val out = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 80, out)
-        if (scaled !== bitmap) {
-            scaled.recycle()
-        }
-        return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-    }
 
     private fun scaleBitmapIfNeeded(src: Bitmap, maxDim: Int): Bitmap {
         val largest = max(src.width, src.height)
@@ -390,7 +425,14 @@ class GeminiTranslationProvider {
         return when (statusCode) {
             400, 403 -> "API Key Gemini không hợp lệ hoặc bị giới hạn ($statusCode). ${apiMessage.take(120)}"
             429 -> "Vượt quá giới hạn gọi Gemini API (429). Hãy chờ vài giây rồi thử lại."
+            503 -> "Gemini API đang quá tải tạm thời (503)."
             else -> "Lỗi Gemini API ($statusCode): ${apiMessage.ifBlank { "Không thể kết nối máy chủ." }.take(140)}"
         }
+    }
+
+    companion object {
+        private const val TAG = "GeminiProvider"
+        private const val MAX_RETRIES = 2
+        private const val RETRY_DELAY_MS = 1500L
     }
 }

@@ -54,6 +54,11 @@ class QuickScreenTransApp : Application() {
             onDismissed = {
                 isAutoScrollEnabled = false
                 ScreenCaptureAccessibilityService.cancelPendingAutoScroll()
+            },
+            onPassThroughGesture = { startX, startY, endX, endY, durationMs ->
+                ScreenCaptureAccessibilityService.requestPassThroughGesture(
+                    startX, startY, endX, endY, durationMs
+                )
             }
         )
 
