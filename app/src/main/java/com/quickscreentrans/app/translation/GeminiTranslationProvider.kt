@@ -322,24 +322,23 @@ class GeminiTranslationProvider {
         var lastError: Throwable? = null
         for (attempt in 0..MAX_RETRIES) {
             try {
-                client.newCall(request).execute().use { response ->
-                    val body = response.body?.string().orEmpty()
-                    if (response.isSuccessful) {
-                        return body
-                    }
-                    val code = response.code
-                    val errorMsg = extractApiError(body, code)
-                    if (code == 503 || code == 429) {
-                        Log.w(TAG, "Gemini HTTP $code (attempt ${attempt + 1}/${MAX_RETRIES + 1})")
-                        lastError = GeminiBusyException(code, errorMsg)
-                        if (attempt < MAX_RETRIES) {
-                            delay(RETRY_DELAY_MS)
-                            continue
-                        }
-                        throw lastError as GeminiBusyException
-                    }
-                    throw IllegalStateException(errorMsg)
+                val (isSuccessful, code, body) = client.newCall(request).execute().use { response ->
+                    Triple(response.isSuccessful, response.code, response.body?.string().orEmpty())
                 }
+                if (isSuccessful) {
+                    return body
+                }
+                val errorMsg = extractApiError(body, code)
+                if (code == 503 || code == 429) {
+                    Log.w(TAG, "Gemini HTTP $code (attempt ${attempt + 1}/${MAX_RETRIES + 1})")
+                    lastError = GeminiBusyException(code, errorMsg)
+                    if (attempt < MAX_RETRIES) {
+                        delay(RETRY_DELAY_MS)
+                        continue
+                    }
+                    throw lastError as GeminiBusyException
+                }
+                throw IllegalStateException(errorMsg)
             } catch (busy: GeminiBusyException) {
                 throw busy
             } catch (io: IOException) {
