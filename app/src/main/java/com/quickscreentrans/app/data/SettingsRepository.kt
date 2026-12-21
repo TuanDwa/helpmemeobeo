@@ -1,6 +1,7 @@
 package com.quickscreentrans.app.data
 
 import android.content.Context
+import android.content.SharedPreferences
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -8,6 +9,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.quickscreentrans.app.service.ChatTranslateTileService
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -17,6 +19,9 @@ private val Context.settingsDataStore: DataStore<Preferences> by preferencesData
 )
 
 class SettingsRepository(private val context: Context) {
+
+    private val togglePrefs: SharedPreferences =
+        context.getSharedPreferences(CHAT_TOGGLE_PREFS, Context.MODE_PRIVATE)
 
     private object Keys {
         val GEMINI_API_KEY = stringPreferencesKey("gemini_api_key")
@@ -53,7 +58,7 @@ class SettingsRepository(private val context: Context) {
             targetLang = prefs[Keys.TARGET_LANG] ?: "vi",
             defaultMode = mode,
             captureDelayMs = (prefs[Keys.CAPTURE_DELAY_MS] ?: 1000L).coerceIn(400L, 1500L),
-            chatTranslatorEnabled = prefs[Keys.CHAT_TRANSLATOR_ENABLED] ?: true,
+            chatTranslatorEnabled = isChatTranslateEnabledSync(),
             chatContextEnabled = prefs[Keys.CHAT_CONTEXT_ENABLED] ?: true,
             chatLangPair = chatPair
         )
@@ -90,8 +95,18 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
+    fun isChatTranslateEnabledSync(): Boolean {
+        return togglePrefs.getBoolean(KEY_IS_CHAT_TRANSLATE_ENABLED, false)
+    }
+
+    fun setChatTranslateEnabledSync(enabled: Boolean) {
+        togglePrefs.edit().putBoolean(KEY_IS_CHAT_TRANSLATE_ENABLED, enabled).commit()
+    }
+
     suspend fun updateChatTranslatorEnabled(enabled: Boolean) {
+        setChatTranslateEnabledSync(enabled)
         context.settingsDataStore.edit { it[Keys.CHAT_TRANSLATOR_ENABLED] = enabled }
+        ChatTranslateTileService.requestStateRefresh(context)
     }
 
     suspend fun updateChatContextEnabled(enabled: Boolean) {
@@ -100,5 +115,10 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun updateChatLangPair(pair: ChatLangPair) {
         context.settingsDataStore.edit { it[Keys.CHAT_LANG_PAIR] = pair.name }
+    }
+
+    companion object {
+        private const val CHAT_TOGGLE_PREFS = "qst_chat_toggle"
+        private const val KEY_IS_CHAT_TRANSLATE_ENABLED = "isChatTranslateEnabled"
     }
 }

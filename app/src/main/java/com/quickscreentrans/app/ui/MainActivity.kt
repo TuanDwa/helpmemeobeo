@@ -407,12 +407,12 @@ private fun MainScreen(app: QuickScreenTransApp) {
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Dịch bàn phím tại chỗ (VI ⇄ ZH ⇄ EN)",
+                            text = "Bật dịch bàn phím tại chỗ",
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "Tự hiện thanh dịch nổi khi gõ trong ô chat (Taobao, Zalo, WeChat...)",
+                            text = "Đồng bộ với nút \"Dịch bàn phím\" trên Control Center (VI ⇄ ZH ⇄ EN). Tắt để không che màn hình.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -421,8 +421,9 @@ private fun MainScreen(app: QuickScreenTransApp) {
                     Switch(
                         checked = settings.chatTranslatorEnabled,
                         onCheckedChange = { enabled ->
-                            scope.launch {
-                                app.settingsRepository.updateChatTranslatorEnabled(enabled)
+                            app.setChatTranslatorEnabled(enabled)
+                            if (!enabled) {
+                                ScreenCaptureAccessibilityService.clearChatStateOnDisable()
                             }
                         }
                     )
@@ -612,12 +613,12 @@ private fun MainScreen(app: QuickScreenTransApp) {
                 }
             }
 
-            // 5. Hướng dẫn thêm nút Dịch nhanh
-            SectionCard(title = "5. Cách đưa nút \"Dịch nhanh\" lên Control Center") {
+            // 5. Hướng dẫn thêm 2 nút lên Control Center
+            SectionCard(title = "5. Cách đưa 2 nút lên Control Center HyperOS") {
                 Text(
                     text = "1. Vuốt góc phải màn hình xuống để mở Control Center HyperOS.\n" +
                         "2. Bấm biểu tượng Chỉnh sửa (cây bút / Edit).\n" +
-                        "3. Kéo phím tắt \"Dịch nhanh\" lên khu vực nút chính.\n" +
+                        "3. Kéo 2 phím tắt \"Dịch nhanh\" (dịch màn hình) và \"Dịch bàn phím\" (công tắc Bật/Tắt dịch chat) lên khu vực nút chính.\n" +
                         "4. Mẹo giữ nền trên HyperOS nội địa: mở Đa nhiệm → giữ thẻ QuickScreenTrans → bấm ổ Khóa.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant

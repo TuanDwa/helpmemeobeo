@@ -60,9 +60,6 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     private var currentForegroundPackage: String? = null
 
     @Volatile
-    private var chatDismissedForPackage: String? = null
-
-    @Volatile
     private var lastEditableText: String = ""
 
     @Volatile
@@ -110,7 +107,6 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
                 currentForegroundPackage = pkg
 
                 if (changedApp) {
-                    chatDismissedForPackage = null
                     lastEditableText = ""
                     lastEditableNode = null
                     scheduleChatPillHide(app)
@@ -128,12 +124,20 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_VIEW_FOCUSED,
             AccessibilityEvent.TYPE_VIEW_CLICKED,
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
+                if (!app.settingsRepository.isChatTranslateEnabledSync()) {
+                    app.chatOverlayController.hide()
+                    return
+                }
                 if (shouldIgnorePackageSwitch(pkg)) return
                 evaluateChatPillVisibility(app, pkg, event)
             }
 
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
                 if (isReplacingText) return
+                if (!app.settingsRepository.isChatTranslateEnabledSync()) {
+                    app.chatOverlayController.hide()
+                    return
+                }
                 val now = SystemClock.elapsedRealtime()
                 if (now - lastContentCheckElapsedMs < 120L) return
                 lastContentCheckElapsedMs = now
@@ -201,7 +205,7 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
         event: AccessibilityEvent
     ) {
         val settings = cachedSettings
-        if (!settings.chatTranslatorEnabled) {
+        if (!app.settingsRepository.isChatTranslateEnabledSync()) {
             app.chatOverlayController.hide()
             return
         }
@@ -228,7 +232,6 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
         if (shouldShow) {
             chatHideDebounceJob?.cancel()
             chatHideDebounceJob = null
-            if (chatDismissedForPackage == pkg) return
             app.chatOverlayController.show(
                 pair = settings.chatLangPair,
                 mode = settings.defaultMode
@@ -241,10 +244,16 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     private fun scheduleChatPillHide(app: QuickScreenTransApp) {
         if (isReplacingText) return
         chatHideDebounceJob?.cancel()
+        if (!app.settingsRepository.isChatTranslateEnabledSync()) {
+            app.chatOverlayController.hide()
+            return
+        }
         chatHideDebounceJob = serviceScope.launch {
             delay(CHAT_HIDE_DEBOUNCE_MS)
             if (isReplacingText) return@launch
-            if (!isImeWindowVisible() && findFocusedEditableNode(null) == null) {
+            if (!app.settingsRepository.isChatTranslateEnabledSync() ||
+                (!isImeWindowVisible() && findFocusedEditableNode(null) == null)
+            ) {
                 app.chatOverlayController.hide()
             }
         }
@@ -340,11 +349,15 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
                             targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
                     }.getOrDefault(false)
 
-                    // Cập nhật lại node mới nhất và đảm bảo thanh dịch luôn hiển thị sẵn sàng
+                    // Cập nhật lại node mới nhất và giữ thanh dịch hiển thị nếu công tắc vẫn đang Bật
                     lastEditableNode = runCatching {
                         rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
                     }.getOrNull() ?: targetNode
-                    app.chatOverlayController.show(pair = pair, mode = mode)
+                    if (app.settingsRepository.isChatTranslateEnabledSync()) {
+                        app.chatOverlayController.show(pair = pair, mode = mode)
+                    } else {
+                        app.chatOverlayController.hide()
+                    }
 
                     serviceScope.launch {
                         delay(550L)
@@ -473,6 +486,40 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
         serviceScope.launch {
             captureAndTranslateInternal(isAutoScroll = false, forceMode = null)
         }
+    }
+
+    private fun dismissShadeAndRefreshChat() {
+        val app = application as? QuickScreenTransApp ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching {
+                performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE)
+            }
+        }
+        serviceScope.launch {
+            delay(350L)
+            if (!app.settingsRepository.isChatTranslateEnabledSync()) return@launch
+            val imeOpen = isImeWindowVisible()
+            val focusedEditable = findFocusedEditableNode(null)
+            if (focusedEditable != null) {
+                lastEditableNode = focusedEditable
+            }
+            if (imeOpen || focusedEditable != null) {
+                val settings = cachedSettings
+                app.chatOverlayController.show(
+                    pair = settings.chatLangPair,
+                    mode = settings.defaultMode
+                )
+            }
+        }
+    }
+
+    private fun clearChatStateOnDisableInternal() {
+        chatHideDebounceJob?.cancel()
+        chatHideDebounceJob = null
+        lastEditableText = ""
+        lastEditableNode = null
+        isReplacingText = false
+        (application as? QuickScreenTransApp)?.chatOverlayController?.hide()
     }
 
     private fun cancelPendingInternal() {
@@ -762,9 +809,12 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
             activeRef?.get()?.translateFocusedInput(pair, mode)
         }
 
-        fun markChatPillDismissed() {
-            val service = activeRef?.get() ?: return
-            service.chatDismissedForPackage = service.currentForegroundPackage
+        fun requestDismissShadeAndRefreshChat() {
+            activeRef?.get()?.dismissShadeAndRefreshChat()
+        }
+
+        fun clearChatStateOnDisable() {
+            activeRef?.get()?.clearChatStateOnDisableInternal()
         }
 
         fun cancelPendingAutoScroll() {

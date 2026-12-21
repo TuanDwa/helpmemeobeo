@@ -80,9 +80,20 @@ class QuickScreenTransApp : Application() {
                 ScreenCaptureAccessibilityService.requestTranslateFocusedInput(pair, mode)
             },
             onUserDismiss = {
-                ScreenCaptureAccessibilityService.markChatPillDismissed()
+                setChatTranslatorEnabled(false)
+                ScreenCaptureAccessibilityService.clearChatStateOnDisable()
             }
         )
+    }
+
+    fun setChatTranslatorEnabled(enabled: Boolean) {
+        settingsRepository.setChatTranslateEnabledSync(enabled)
+        if (!enabled) {
+            chatOverlayController.hide()
+        }
+        appScope.launch {
+            settingsRepository.updateChatTranslatorEnabled(enabled)
+        }
     }
 
     private fun retranslateOnOverlay(mode: TranslationMode) {

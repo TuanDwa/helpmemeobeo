@@ -73,6 +73,18 @@
             </intent-filter>
         </service>
 
+        <!-- Quick Settings Tile thứ 2: Bật/Tắt Dịch bàn phím tại chỗ trên Control Center HyperOS -->
+        <service
+            android:name=".service.ChatTranslateTileService"
+            android:exported="true"
+            android:icon="@drawable/ic_chat_translate_tile"
+            android:label="@string/chat_tile_label"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
+
     </application>
 
 </manifest>
