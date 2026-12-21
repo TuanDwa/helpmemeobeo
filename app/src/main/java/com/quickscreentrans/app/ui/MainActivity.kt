@@ -1,5 +1,8 @@
 package com.quickscreentrans.app.ui
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -82,6 +85,7 @@ import com.quickscreentrans.app.data.TranslationMode
 import com.quickscreentrans.app.service.ScreenCaptureAccessibilityService
 import com.quickscreentrans.app.translation.OfflineModelStatus
 import com.quickscreentrans.app.ui.theme.QuickScreenTransTheme
+import com.quickscreentrans.app.util.CrashLogger
 import com.quickscreentrans.app.util.HyperOsPermissionHelper
 import kotlinx.coroutines.launch
 import kotlin.math.roundToLong
@@ -129,6 +133,7 @@ private fun MainScreen(app: QuickScreenTransApp) {
     var geminiModelDraft by remember { mutableStateOf(DEFAULT_GEMINI_MODEL) }
     var modelLoaded by remember { mutableStateOf(false) }
     var showApiKey by remember { mutableStateOf(false) }
+    var lastCrashLog by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(settings.geminiApiKey) {
         if (!apiKeyLoaded) {
@@ -151,6 +156,7 @@ private fun MainScreen(app: QuickScreenTransApp) {
             overlayGranted = HyperOsPermissionHelper.isOverlayGranted(context),
             batteryUnrestricted = HyperOsPermissionHelper.isIgnoringBatteryOptimizations(context)
         )
+        lastCrashLog = CrashLogger.getLastCrash(context)
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -199,6 +205,62 @@ private fun MainScreen(app: QuickScreenTransApp) {
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             StatusBannerCard(perms = perms)
+
+            val crashTrace = lastCrashLog
+            if (!crashTrace.isNullOrBlank()) {
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF450A0A)),
+                    border = BorderStroke(1.dp, Color(0xFFFB7185))
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "Phát hiện lỗi crash ở lần dùng trước (Crash Logger)",
+                            fontWeight = FontWeight.Bold,
+                            color = Color(0xFFFECDD3),
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = crashTrace,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFFFFE4E6)
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Button(
+                                onClick = {
+                                    runCatching {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        cm?.setPrimaryClip(ClipData.newPlainText("QuickScreenTrans-CrashLog", crashTrace))
+                                        Toast.makeText(context, "Đã copy crash log", Toast.LENGTH_SHORT).show()
+                                    }.onFailure {
+                                        Toast.makeText(context, "Không thể copy log", Toast.LENGTH_SHORT).show()
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Text("Copy log lỗi")
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    CrashLogger.clearLastCrash(context)
+                                    lastCrashLog = null
+                                },
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Text("Xóa log")
+                            }
+                        }
+                    }
+                }
+            }
 
             // 1. Checklist cấp quyền HyperOS
             SectionCard(title = "1. Checklist cấp quyền (HyperOS CN)") {

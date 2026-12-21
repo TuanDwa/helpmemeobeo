@@ -8,6 +8,7 @@ import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -76,10 +77,12 @@ class ChatOverlayController(
     fun hide() {
         mainHandler.post {
             val view = pillView ?: return@post
-            runCatching {
-                windowManager.removeViewImmediate(view)
-            }.onFailure {
-                runCatching { windowManager.removeView(view) }
+            try {
+                if (view.isAttachedToWindow || view.parent != null) {
+                    windowManager.removeViewImmediate(view)
+                }
+            } catch (err: Throwable) {
+                Log.e("ChatOverlay", "Lỗi removeView chat pill", err)
             }
             pillView = null
             btnPair = null

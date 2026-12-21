@@ -277,13 +277,22 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
                             Toast.LENGTH_SHORT
                         ).show()
                     } else {
-                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        cm.setPrimaryClip(ClipData.newPlainText("QuickScreenTrans-Chat", translated))
-                        Toast.makeText(
-                            this@ScreenCaptureAccessibilityService,
-                            "Đã dịch & copy (bấm Dán)",
-                            Toast.LENGTH_SHORT
-                        ).show()
+                        val safeTranslated = translated.trim()
+                        if (safeTranslated.isNotBlank()) {
+                            mainExecutor.execute {
+                                try {
+                                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    cm?.setPrimaryClip(ClipData.newPlainText("QuickScreenTrans", safeTranslated))
+                                    Toast.makeText(
+                                        this@ScreenCaptureAccessibilityService,
+                                        "Đã dịch & copy (bấm Dán)",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                } catch (err: Throwable) {
+                                    Log.e(TAG, "Lỗi copy fallback chat", err)
+                                }
+                            }
+                        }
                     }
                 },
                 onFailure = { err ->

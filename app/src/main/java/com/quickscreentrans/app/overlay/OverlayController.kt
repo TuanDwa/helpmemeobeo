@@ -428,9 +428,13 @@ class OverlayController(
     private fun bringPillToFrontInternal() {
         val pill = pillRoot ?: return
         val params = pillLayoutParams ?: return
-        runCatching {
-            windowManager.removeViewImmediate(pill)
+        try {
+            if (pill.isAttachedToWindow || pill.parent != null) {
+                windowManager.removeViewImmediate(pill)
+            }
             windowManager.addView(pill, params)
+        } catch (err: Throwable) {
+            Log.e(TAG, "Lỗi bringPillToFrontInternal", err)
         }
     }
 
@@ -517,63 +521,83 @@ class OverlayController(
             var movedBeyondSlop = false
 
             val longPressRunnable = Runnable {
-                if (!movedBeyondSlop) {
-                    longPressFired = true
-                    runCatching {
-                        boxView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                try {
+                    if (!movedBeyondSlop && boxView.isAttachedToWindow) {
+                        longPressFired = true
+                        try {
+                            boxView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        } catch (hErr: Throwable) {
+                            Log.w(TAG, "Bỏ qua lỗi HapticFeedback", hErr)
+                        }
+                        copyToClipboard(
+                            label = "QuickScreenTrans-VI",
+                            content = block.translatedText,
+                            toastMsg = "Đã copy: ${previewSnippet(block.translatedText)}"
+                        )
                     }
-                    copyToClipboard(
-                        label = "QuickScreenTrans-VI",
-                        content = block.translatedText,
-                        toastMsg = "Đã copy: ${previewSnippet(block.translatedText)}"
-                    )
+                } catch (err: Throwable) {
+                    Log.e(TAG, "Lỗi trong longPressRunnable", err)
                 }
             }
 
+            // Hủy callback ngay khi view bị gỡ khỏi WindowManager để tránh đụng view đã chết
+            boxView.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) = Unit
+                override fun onViewDetachedFromWindow(v: View) {
+                    mainHandler.removeCallbacks(longPressRunnable)
+                }
+            })
+
             boxView.setOnTouchListener { v, event ->
-                when (event.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        downRawX = event.rawX
-                        downRawY = event.rawY
-                        lastRawX = event.rawX
-                        lastRawY = event.rawY
-                        downTimeMs = event.downTime
-                        longPressFired = false
-                        movedBeyondSlop = false
-                        mainHandler.removeCallbacks(longPressRunnable)
-                        mainHandler.postDelayed(longPressRunnable, LONG_PRESS_COPY_MS)
-                        true
-                    }
-                    MotionEvent.ACTION_MOVE -> {
-                        lastRawX = event.rawX
-                        lastRawY = event.rawY
-                        val dist = kotlin.math.hypot(
-                            (lastRawX - downRawX).toDouble(),
-                            (lastRawY - downRawY).toDouble()
-                        )
-                        if (dist > touchSlop) {
-                            movedBeyondSlop = true
+                try {
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            downRawX = event.rawX
+                            downRawY = event.rawY
+                            lastRawX = event.rawX
+                            lastRawY = event.rawY
+                            downTimeMs = event.downTime
+                            longPressFired = false
+                            movedBeyondSlop = false
                             mainHandler.removeCallbacks(longPressRunnable)
+                            mainHandler.postDelayed(longPressRunnable, LONG_PRESS_COPY_MS)
+                            true
                         }
-                        true
-                    }
-                    MotionEvent.ACTION_UP -> {
-                        mainHandler.removeCallbacks(longPressRunnable)
-                        lastRawX = event.rawX
-                        lastRawY = event.rawY
-                        val elapsed = (event.eventTime - downTimeMs).coerceAtLeast(40L)
-                        if (!longPressFired) {
-                            onPassThroughGesture(downRawX, downRawY, lastRawX, lastRawY, elapsed)
-                        } else {
-                            v.performClick()
+                        MotionEvent.ACTION_MOVE -> {
+                            lastRawX = event.rawX
+                            lastRawY = event.rawY
+                            val dist = kotlin.math.hypot(
+                                (lastRawX - downRawX).toDouble(),
+                                (lastRawY - downRawY).toDouble()
+                            )
+                            if (dist > touchSlop) {
+                                movedBeyondSlop = true
+                                mainHandler.removeCallbacks(longPressRunnable)
+                            }
+                            true
                         }
-                        true
+                        MotionEvent.ACTION_UP -> {
+                            mainHandler.removeCallbacks(longPressRunnable)
+                            lastRawX = event.rawX
+                            lastRawY = event.rawY
+                            val elapsed = (event.eventTime - downTimeMs).coerceAtLeast(40L)
+                            if (!longPressFired) {
+                                onPassThroughGesture(downRawX, downRawY, lastRawX, lastRawY, elapsed)
+                            } else {
+                                v.performClick()
+                            }
+                            true
+                        }
+                        MotionEvent.ACTION_CANCEL -> {
+                            mainHandler.removeCallbacks(longPressRunnable)
+                            true
+                        }
+                        else -> false
                     }
-                    MotionEvent.ACTION_CANCEL -> {
-                        mainHandler.removeCallbacks(longPressRunnable)
-                        true
-                    }
-                    else -> false
+                } catch (err: Throwable) {
+                    mainHandler.removeCallbacks(longPressRunnable)
+                    Log.e(TAG, "Lỗi trong onTouchListener box overlay", err)
+                    false
                 }
             }
 
@@ -602,10 +626,19 @@ class OverlayController(
     }
 
     private fun safeRemoveView(view: View) {
-        runCatching {
+        try {
+            if (!view.isAttachedToWindow && view.parent == null) return
             windowManager.removeViewImmediate(view)
-        }.onFailure {
-            runCatching { windowManager.removeView(view) }
+        } catch (err: IllegalArgumentException) {
+            Log.w(TAG, "View đã bị gỡ trước đó: ${err.message}")
+        } catch (err: Throwable) {
+            try {
+                if (view.isAttachedToWindow || view.parent != null) {
+                    windowManager.removeView(view)
+                }
+            } catch (err2: Throwable) {
+                Log.e(TAG, "Lỗi safeRemoveView", err2)
+            }
         }
     }
 
@@ -666,10 +699,38 @@ class OverlayController(
         }
     }
 
-    private fun copyToClipboard(label: String, content: String, toastMsg: String) {
-        val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        cm.setPrimaryClip(ClipData.newPlainText(label, content))
-        Toast.makeText(appContext, toastMsg, Toast.LENGTH_SHORT).show()
+    private fun copyToClipboard(label: String, content: String?, toastMsg: String) {
+        val safeText = content?.trim()
+        if (safeText.isNullOrBlank()) return
+
+        val action = Runnable {
+            try {
+                val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                if (cm == null) {
+                    Log.e(TAG, "ClipboardManager null")
+                    Toast.makeText(appContext, "Không thể truy cập Clipboard.", Toast.LENGTH_SHORT).show()
+                    return@Runnable
+                }
+                val clip = ClipData.newPlainText(label.ifBlank { "QuickScreenTrans" }, safeText)
+                cm.setPrimaryClip(clip)
+                Toast.makeText(appContext, toastMsg, Toast.LENGTH_SHORT).show()
+            } catch (err: Throwable) {
+                Log.e(TAG, "Lỗi copyToClipboard trên HyperOS", err)
+                runCatching {
+                    Toast.makeText(
+                        appContext,
+                        "Không thể copy (HyperOS chặn hoặc lỗi hệ thống).",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action.run()
+        } else {
+            mainHandler.post(action)
+        }
     }
 
     private fun previewSnippet(text: String): String {

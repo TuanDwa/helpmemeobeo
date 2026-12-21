@@ -7,6 +7,7 @@ import com.quickscreentrans.app.overlay.ChatOverlayController
 import com.quickscreentrans.app.overlay.OverlayController
 import com.quickscreentrans.app.service.ScreenCaptureAccessibilityService
 import com.quickscreentrans.app.translation.TranslationEngine
+import com.quickscreentrans.app.util.CrashLogger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -34,6 +35,7 @@ class QuickScreenTransApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        CrashLogger.install(this)
         settingsRepository = SettingsRepository(this)
         translationEngine = TranslationEngine()
         overlayController = OverlayController(
