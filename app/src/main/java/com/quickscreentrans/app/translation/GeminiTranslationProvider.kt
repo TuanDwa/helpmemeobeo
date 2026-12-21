@@ -3,6 +3,7 @@ package com.quickscreentrans.app.translation
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.util.Base64
+import com.quickscreentrans.app.data.DEFAULT_GEMINI_MODEL
 import com.quickscreentrans.app.data.SupportedLanguages
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -18,8 +19,7 @@ import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
- * Dịch sâu bằng Gemini 2.5 Flash (gửi ảnh màn hình đã nén JPEG kèm danh sách khối OCR có id
- * để trả về đúng bản dịch cho từng tọa độ boundingBox trên màn hình Taobao / 得物).
+ * Dịch sâu bằng Gemini API (mặc định gemini-3.5-flash-lite, có thể đổi model ngay trong Cài đặt).
  */
 class GeminiTranslationProvider {
 
@@ -29,12 +29,18 @@ class GeminiTranslationProvider {
         .writeTimeout(25, TimeUnit.SECONDS)
         .build()
 
+    private fun buildEndpointUrl(model: String, apiKey: String): String {
+        val cleanModel = model.trim().removePrefix("models/").trim().ifEmpty { DEFAULT_GEMINI_MODEL }
+        return "https://generativelanguage.googleapis.com/v1beta/models/$cleanModel:generateContent?key=$apiKey"
+    }
+
     suspend fun translateBlocksDeep(
         apiKey: String,
         bitmap: Bitmap?,
         blocks: List<OcrBlock>,
         sourceLang: String,
-        targetLang: String
+        targetLang: String,
+        model: String = DEFAULT_GEMINI_MODEL
     ): Result<List<TranslatedBlock>> = withContext(Dispatchers.IO) {
         val trimmedKey = apiKey.trim()
         if (trimmedKey.isEmpty()) {
@@ -50,7 +56,8 @@ class GeminiTranslationProvider {
                 bitmap = bitmap,
                 ocrFallbackText = "",
                 sourceLang = sourceLang,
-                targetLang = targetLang
+                targetLang = targetLang,
+                model = model
             )
             return@withContext fallback.map { text ->
                 val w = if (bitmap != null && !bitmap.isRecycled) bitmap.width else 1080
@@ -120,7 +127,7 @@ class GeminiTranslationProvider {
                         .put("responseMimeType", "application/json")
                 )
 
-            val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$trimmedKey"
+            val url = buildEndpointUrl(model, trimmedKey)
             val request = Request.Builder()
                 .url(url)
                 .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
@@ -152,7 +159,8 @@ class GeminiTranslationProvider {
         bitmap: Bitmap?,
         ocrFallbackText: String,
         sourceLang: String,
-        targetLang: String
+        targetLang: String,
+        model: String = DEFAULT_GEMINI_MODEL
     ): Result<String> = withContext(Dispatchers.IO) {
         val trimmedKey = apiKey.trim()
         if (trimmedKey.isEmpty()) {
@@ -208,7 +216,7 @@ class GeminiTranslationProvider {
                     .put("maxOutputTokens", 1200)
             )
 
-            val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$trimmedKey"
+            val url = buildEndpointUrl(model, trimmedKey)
             val request = Request.Builder()
                 .url(url)
                 .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
@@ -228,7 +236,8 @@ class GeminiTranslationProvider {
         apiKey: String,
         text: String,
         sourceLang: String,
-        targetLang: String
+        targetLang: String,
+        model: String = DEFAULT_GEMINI_MODEL
     ): Result<String> = withContext(Dispatchers.IO) {
         val trimmedKey = apiKey.trim()
         if (trimmedKey.isEmpty()) {
@@ -265,7 +274,7 @@ class GeminiTranslationProvider {
                         .put("maxOutputTokens", 400)
                 )
 
-            val url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$trimmedKey"
+            val url = buildEndpointUrl(model, trimmedKey)
             val request = Request.Builder()
                 .url(url)
                 .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))

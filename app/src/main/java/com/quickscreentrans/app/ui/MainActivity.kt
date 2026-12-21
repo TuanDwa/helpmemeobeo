@@ -75,6 +75,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.quickscreentrans.app.QuickScreenTransApp
 import com.quickscreentrans.app.data.AppSettings
+import com.quickscreentrans.app.data.DEFAULT_GEMINI_MODEL
 import com.quickscreentrans.app.data.LanguageOption
 import com.quickscreentrans.app.data.SupportedLanguages
 import com.quickscreentrans.app.data.TranslationMode
@@ -125,12 +126,21 @@ private fun MainScreen(app: QuickScreenTransApp) {
 
     var apiKeyDraft by remember { mutableStateOf("") }
     var apiKeyLoaded by remember { mutableStateOf(false) }
+    var geminiModelDraft by remember { mutableStateOf(DEFAULT_GEMINI_MODEL) }
+    var modelLoaded by remember { mutableStateOf(false) }
     var showApiKey by remember { mutableStateOf(false) }
 
     LaunchedEffect(settings.geminiApiKey) {
         if (!apiKeyLoaded) {
             apiKeyDraft = settings.geminiApiKey
             apiKeyLoaded = true
+        }
+    }
+
+    LaunchedEffect(settings.geminiModel) {
+        if (!modelLoaded) {
+            geminiModelDraft = settings.geminiModel
+            modelLoaded = true
         }
     }
 
@@ -422,12 +432,30 @@ private fun MainScreen(app: QuickScreenTransApp) {
                 }
             }
 
-            // 4. Gemini API Key (Dịch sâu AI)
-            SectionCard(title = "4. Gemini API Key (Model gemini-2.5-flash)") {
+            // 4. Gemini API Key & Model (Dịch sâu AI)
+            SectionCard(title = "4. Gemini AI (Model ${settings.geminiModel})") {
                 Text(
                     text = "Lưu nội bộ bằng Jetpack DataStore. Chế độ [Sâu - Gemini AI] gửi ảnh nén JPEG kèm prompt chuyên dịch Taobao, 得物, Pinduoduo.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                OutlinedTextField(
+                    value = geminiModelDraft,
+                    onValueChange = { geminiModelDraft = it },
+                    label = { Text("Tên model Gemini (tự đổi nếu Google cập nhật)") },
+                    placeholder = { Text(DEFAULT_GEMINI_MODEL) },
+                    singleLine = true,
+                    trailingIcon = {
+                        OutlinedButton(
+                            onClick = { geminiModelDraft = DEFAULT_GEMINI_MODEL },
+                            modifier = Modifier.padding(end = 6.dp),
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text("Mặc định", style = MaterialTheme.typography.labelSmall)
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth()
                 )
 
                 OutlinedTextField(
@@ -457,15 +485,26 @@ private fun MainScreen(app: QuickScreenTransApp) {
                 ) {
                     Button(
                         onClick = {
+                            val cleanModel = geminiModelDraft
+                                .trim()
+                                .removePrefix("models/")
+                                .trim()
+                                .ifEmpty { DEFAULT_GEMINI_MODEL }
+                            geminiModelDraft = cleanModel
                             scope.launch {
                                 app.settingsRepository.updateGeminiApiKey(apiKeyDraft)
-                                Toast.makeText(context, "Đã lưu Gemini API Key", Toast.LENGTH_SHORT).show()
+                                app.settingsRepository.updateGeminiModel(cleanModel)
+                                Toast.makeText(
+                                    context,
+                                    "Đã lưu API Key & model $cleanModel",
+                                    Toast.LENGTH_SHORT
+                                ).show()
                             }
                         },
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(10.dp)
                     ) {
-                        Text("Lưu API Key")
+                        Text("Lưu cấu hình")
                     }
                     OutlinedButton(
                         onClick = {
@@ -477,7 +516,7 @@ private fun MainScreen(app: QuickScreenTransApp) {
                         },
                         shape = RoundedCornerShape(10.dp)
                     ) {
-                        Text("Xóa")
+                        Text("Xóa Key")
                     }
                 }
             }

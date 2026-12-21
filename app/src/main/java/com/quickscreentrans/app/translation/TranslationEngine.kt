@@ -85,7 +85,8 @@ class TranslationEngine(
                 apiKey = settings.geminiApiKey,
                 text = clean,
                 sourceLang = sourceLang,
-                targetLang = targetLang
+                targetLang = targetLang,
+                model = settings.geminiModel
             ).map { translated -> targetLang to translated }
         } else {
             runCatching {
@@ -228,13 +229,14 @@ class TranslationEngine(
             }
         }
 
-        // Chế độ Dịch sâu - Gemini 2.5 Flash (dịch lại đúng từng khối tọa độ OCR theo ngữ cảnh Taobao/得物)
+        // Chế độ Dịch sâu - Gemini AI (dịch lại đúng từng khối tọa độ OCR theo ngữ cảnh Taobao/得物)
         val geminiResult = geminiProvider.translateBlocksDeep(
             apiKey = settings.geminiApiKey,
             bitmap = session.bitmap,
             blocks = session.ocrBlocks,
             sourceLang = settings.sourceLang,
-            targetLang = settings.targetLang
+            targetLang = settings.targetLang,
+            model = settings.geminiModel
         )
 
         val elapsed = SystemClock.elapsedRealtime() - startMs

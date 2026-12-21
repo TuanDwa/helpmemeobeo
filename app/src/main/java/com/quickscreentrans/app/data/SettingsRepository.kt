@@ -20,6 +20,7 @@ class SettingsRepository(private val context: Context) {
 
     private object Keys {
         val GEMINI_API_KEY = stringPreferencesKey("gemini_api_key")
+        val GEMINI_MODEL = stringPreferencesKey("gemini_model")
         val SOURCE_LANG = stringPreferencesKey("source_lang")
         val TARGET_LANG = stringPreferencesKey("target_lang")
         val DEFAULT_MODE = stringPreferencesKey("default_mode")
@@ -37,8 +38,16 @@ class SettingsRepository(private val context: Context) {
         val chatPair = runCatching { ChatLangPair.valueOf(pairRaw) }
             .getOrDefault(ChatLangPair.VI_ZH)
 
+        val storedModel = prefs[Keys.GEMINI_MODEL]?.trim().orEmpty()
+        val effectiveModel = if (storedModel.isEmpty() || storedModel == "gemini-2.5-flash") {
+            DEFAULT_GEMINI_MODEL
+        } else {
+            storedModel
+        }
+
         AppSettings(
             geminiApiKey = prefs[Keys.GEMINI_API_KEY] ?: "",
+            geminiModel = effectiveModel,
             sourceLang = prefs[Keys.SOURCE_LANG] ?: "auto",
             targetLang = prefs[Keys.TARGET_LANG] ?: "vi",
             defaultMode = mode,
@@ -52,6 +61,13 @@ class SettingsRepository(private val context: Context) {
 
     suspend fun updateGeminiApiKey(apiKey: String) {
         context.settingsDataStore.edit { it[Keys.GEMINI_API_KEY] = apiKey.trim() }
+    }
+
+    suspend fun updateGeminiModel(model: String) {
+        val clean = model.trim().removePrefix("models/").trim()
+        context.settingsDataStore.edit {
+            it[Keys.GEMINI_MODEL] = clean.ifEmpty { DEFAULT_GEMINI_MODEL }
+        }
     }
 
     suspend fun updateSourceLang(code: String) {

@@ -381,7 +381,7 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
                     app.overlayController.showLoading(
                         mode = effectiveMode,
                         statusMessage = if (effectiveMode == TranslationMode.DEEP_GEMINI) {
-                            "Đang gửi ảnh lên Gemini 2.5 Flash..."
+                            "Đang gửi ảnh lên Gemini AI..."
                         } else {
                             "Đang nhận diện chữ & dịch offline..."
                         }

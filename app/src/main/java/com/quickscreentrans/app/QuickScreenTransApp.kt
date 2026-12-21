@@ -82,7 +82,7 @@ class QuickScreenTransApp : Application() {
         overlayController.showLoading(
             mode = mode,
             statusMessage = if (mode == TranslationMode.DEEP_GEMINI) {
-                "Đang dịch lại bằng Gemini 2.5 Flash..."
+                "Đang dịch lại bằng Gemini AI..."
             } else {
                 "Đang dịch lại bằng ML Kit Offline..."
             }

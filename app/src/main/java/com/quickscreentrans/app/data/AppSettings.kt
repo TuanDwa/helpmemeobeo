@@ -51,8 +51,11 @@ object SupportedLanguages {
     }
 }
 
+const val DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+
 data class AppSettings(
     val geminiApiKey: String = "",
+    val geminiModel: String = DEFAULT_GEMINI_MODEL,
     val sourceLang: String = "auto",
     val targetLang: String = "vi",
     val defaultMode: TranslationMode = TranslationMode.FAST_MLKIT,

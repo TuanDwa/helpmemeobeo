@@ -7,7 +7,7 @@
 - **Thu gọn Control Center tự động**: Dùng `GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE` (API 31+) kèm độ trễ tinh chỉnh được (`250ms–800ms`, mặc định `450ms`) để tránh chụp dính thanh điều khiển HyperOS.
 - **2 chế độ dịch chuyển đổi ngay trên Overlay Bottom Sheet (không cần chụp lại)**:
   1. **Nhanh - ML Kit (Offline)**: `ChineseTextRecognizerOptions` (đọc tốt cả tiếng Trung Giản/Phồn thể và tiếng Anh) + ML Kit Language ID + ML Kit Translate offline (`< 0.5–1s` sau khi tải gói ngôn ngữ).
-  2. **Sâu - Gemini AI (`gemini-2.5-flash`)**: Gửi ảnh chụp màn hình nén JPEG (≤1280px) kèm prompt tối ưu cho giao diện mua sắm/giao tiếp Trung Quốc (Taobao, 得物 Dewu, Pinduoduo, WeChat) — tự fallback sang text OCR nếu không có ảnh.
+  2. **Sâu - Gemini AI (`gemini-3.5-flash-lite`, đổi được trong Cài đặt)**: Gửi ảnh chụp màn hình nén JPEG (≤1280px) kèm prompt tối ưu cho giao diện mua sắm/giao tiếp Trung Quốc (Taobao, 得物 Dewu, Pinduoduo, WeChat) — tự fallback sang text OCR nếu không có ảnh.
 - **Overlay Bottom Sheet gọn nhẹ**: Có nút chuyển nhanh `[Nhanh - ML Kit]` / `[Sâu - Gemini AI]`, nút Copy bản dịch, nút Đóng nhanh và chạm ra vùng tối bên ngoài để tắt.
 
 ## Cấu trúc thư mục
