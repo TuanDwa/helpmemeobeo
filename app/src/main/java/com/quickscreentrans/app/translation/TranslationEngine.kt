@@ -148,7 +148,10 @@ class TranslationEngine(
             )
             if (aiResult.isSuccess) {
                 return aiResult.map { translated ->
-                    ChatTranslateResult(targetLang = targetLang, translatedText = translated)
+                    ChatTranslateResult(
+                        targetLang = targetLang,
+                        translatedText = preserveQuestionMark(clean, translated, targetLang)
+                    )
                 }
             }
 
@@ -166,7 +169,7 @@ class TranslationEngine(
                     }
                     ChatTranslateResult(
                         targetLang = targetLang,
-                        translatedText = fastTranslated,
+                        translatedText = preserveQuestionMark(clean, fastTranslated, targetLang),
                         usedFallbackFast = true
                     )
                 }
@@ -183,8 +186,51 @@ class TranslationEngine(
             if (translated.isEmpty()) {
                 throw IllegalStateException("Không nhận được bản dịch ML Kit.")
             }
-            ChatTranslateResult(targetLang = targetLang, translatedText = translated)
+            ChatTranslateResult(
+                targetLang = targetLang,
+                translatedText = preserveQuestionMark(clean, translated, targetLang)
+            )
         }
+    }
+
+    /**
+     * Hậu xử lý nhẹ đảm bảo câu hỏi trong bản gốc không bị mất dấu hỏi khi dịch.
+     */
+    private fun preserveQuestionMark(original: String, translated: String, targetLang: String): String {
+        val out = translated.trim()
+        if (out.isEmpty()) return out
+        if (out.endsWith("?") || out.endsWith("？")) return out
+
+        val lower = original.trim().lowercase()
+        val hasExplicitQuestionMark = lower.endsWith("?") || lower.endsWith("？")
+        val hasViQuestionPattern =
+            lower.endsWith(" không") ||
+                lower.endsWith(" ko") ||
+                lower.endsWith(" chưa") ||
+                lower.endsWith(" thế") ||
+                lower.endsWith(" nhỉ") ||
+                lower.endsWith(" à") ||
+                lower.endsWith(" ạ?") ||
+                lower.endsWith(" được không") ||
+                lower.endsWith(" bao nhiêu") ||
+                lower.endsWith(" mấy") ||
+                lower.contains("bao nhiêu") ||
+                lower.contains("được không") ||
+                lower.contains("có phải") ||
+                lower.contains("tại sao") ||
+                lower.contains("khi nào") ||
+                lower.contains("ở đâu") ||
+                lower.contains("cái nào") ||
+                lower.contains("size nào") ||
+                lower.contains("màu nào")
+        val hasZhQuestionWord = original.contains("吗") || original.contains("呢") ||
+            original.contains("多少") || original.contains("怎么") || original.contains("哪")
+
+        if (hasExplicitQuestionMark || hasViQuestionPattern || hasZhQuestionWord) {
+            val stripped = out.trimEnd('.', '。', '!', '！', ' ')
+            return if (targetLang == "zh") "$stripped？" else "$stripped?"
+        }
+        return out
     }
 
     private suspend fun resolveChatDirection(text: String, pair: ChatLangPair): Pair<String, String> {

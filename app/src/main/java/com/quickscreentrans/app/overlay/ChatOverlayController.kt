@@ -76,6 +76,19 @@ class ChatOverlayController(
 
     fun hide() {
         mainHandler.post {
+            // Chỉ ẩn bằng View.GONE trên Main Thread, KHÔNG removeView hay hủy tham chiếu
+            // để thanh luôn bật lại tức thì khi gõ tiếp hoặc sau ACTION_SET_TEXT.
+            pillView?.visibility = View.GONE
+            spinner?.visibility = View.GONE
+            btnTranslate?.isEnabled = true
+            btnTranslate?.alpha = 1f
+            btnTranslate?.text = "Dịch"
+            isLoading = false
+        }
+    }
+
+    fun destroy() {
+        mainHandler.post {
             val view = pillView ?: return@post
             try {
                 if (view.isAttachedToWindow || view.parent != null) {
@@ -93,7 +106,7 @@ class ChatOverlayController(
         }
     }
 
-    fun isShowing(): Boolean = pillView != null
+    fun isShowing(): Boolean = pillView != null && pillView?.visibility == View.VISIBLE
 
     private fun ensureAttached() {
         if (pillView != null) return

@@ -265,11 +265,14 @@ class GeminiTranslationProvider {
             "Tiếng ${SupportedLanguages.displayName(targetLang)}"
         }
 
+        val questionRule = "Giữ nguyên tuyệt đối ngữ khí và loại câu của bản gốc: nếu câu gốc là câu hỏi (có từ để hỏi như 'không', 'chưa', 'mấy', 'sao', 'nào', 'bao nhiêu', 'được không', hoặc dấu '?') thì BẮT BUỘC phải dịch thành câu hỏi tự nhiên ở ngôn ngữ đích (tiếng Trung dùng đúng trợ từ nghi vấn như 吗 / 呢 / 还是 / 多少 / 怎么... + dấu '？'; tiếng Anh dùng đúng cấu trúc câu hỏi + '?'). Tuyệt đối KHÔNG biến câu hỏi thành câu khẳng định."
+
         val prompt = if (chatContext.isNotBlank()) {
             """
                 Bạn là trợ lý dịch tin nhắn giao tiếp thực tế (nhất là mua bán, hỏi hàng).
                 Dưới đây là ngữ cảnh các tin nhắn ngay phía trên để bạn hiểu đúng ý định, xưng hô và thuật ngữ (size, màu, giá, ship...).
                 Hãy CHỈ DỊCH câu trả lời của tôi từ tiếng $srcName sang $dstName sao cho tự nhiên, lịch sự, đúng ngữ cảnh.
+                $questionRule
                 Chỉ trả về duy nhất câu đã dịch, không giải thích, không thêm dấu ngoặc kép.
 
                 [NGỮ CẢNH HỘI THOẠI PHÍA TRÊN - CHỈ ĐỂ THAM KHẢO, KHÔNG DỊCH PHẦN NÀY]:
@@ -287,6 +290,7 @@ class GeminiTranslationProvider {
             """
                 Hãy dịch tin nhắn sau từ tiếng $srcName sang $dstName.
                 $extraHint
+                $questionRule
                 Chỉ trả về đúng câu bản dịch để gửi ngay, KHÔNG giải thích, KHÔNG đặt trong dấu ngoặc kép.
 
                 Tin nhắn gốc:

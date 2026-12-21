@@ -15,8 +15,10 @@ import android.util.Log
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import android.widget.Toast
 import com.quickscreentrans.app.QuickScreenTransApp
+import com.quickscreentrans.app.data.AppSettings
 import com.quickscreentrans.app.data.ChatLangPair
 import com.quickscreentrans.app.data.SupportedLanguages
 import com.quickscreentrans.app.data.TranslationMode
@@ -40,8 +42,16 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var scrollDebounceJob: Job? = null
+    private var chatHideDebounceJob: Job? = null
     private var lastScreenshotElapsedMs: Long = 0L
+    private var lastContentCheckElapsedMs: Long = 0L
     private var captureGeneration: Long = 0L
+
+    @Volatile
+    private var cachedSettings: AppSettings = AppSettings()
+
+    @Volatile
+    private var isReplacingText: Boolean = false
 
     @Volatile
     private var activeTargetPackage: String? = null
@@ -55,10 +65,24 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     @Volatile
     private var lastEditableText: String = ""
 
+    @Volatile
+    private var lastEditableNode: AccessibilityNodeInfo? = null
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         activeRef = WeakReference(this)
         KeepAliveForegroundService.start(this)
+        val app = application as? QuickScreenTransApp
+        if (app != null) {
+            serviceScope.launch {
+                app.settingsRepository.settingsFlow.collect { latest ->
+                    cachedSettings = latest
+                    if (!latest.chatTranslatorEnabled) {
+                        app.chatOverlayController.hide()
+                    }
+                }
+            }
+        }
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -80,6 +104,7 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
 
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
+                if (isReplacingText) return
                 if (shouldIgnorePackageSwitch(pkg)) return
                 val changedApp = currentForegroundPackage != null && currentForegroundPackage != pkg
                 currentForegroundPackage = pkg
@@ -87,7 +112,8 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
                 if (changedApp) {
                     chatDismissedForPackage = null
                     lastEditableText = ""
-                    app.chatOverlayController.hide()
+                    lastEditableNode = null
+                    scheduleChatPillHide(app)
                 }
 
                 val tracked = activeTargetPackage
@@ -99,14 +125,20 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
                 }
             }
 
-            AccessibilityEvent.TYPE_VIEW_FOCUSED -> {
-                if (shouldIgnorePackageSwitch(pkg)) return
-                handleEditableEvent(app, pkg, event)
-            }
-
+            AccessibilityEvent.TYPE_VIEW_FOCUSED,
+            AccessibilityEvent.TYPE_VIEW_CLICKED,
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
                 if (shouldIgnorePackageSwitch(pkg)) return
-                handleEditableEvent(app, pkg, event)
+                evaluateChatPillVisibility(app, pkg, event)
+            }
+
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
+                if (isReplacingText) return
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastContentCheckElapsedMs < 120L) return
+                lastContentCheckElapsedMs = now
+                if (shouldIgnorePackageSwitch(pkg)) return
+                evaluateChatPillVisibility(app, pkg, event)
             }
 
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
@@ -143,42 +175,78 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun handleEditableEvent(
+    private fun isImeWindowVisible(): Boolean {
+        return runCatching {
+            windows?.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } == true
+        }.getOrDefault(false)
+    }
+
+    private fun findFocusedEditableNode(event: AccessibilityEvent?): AccessibilityNodeInfo? {
+        val fromEvent = event?.source
+        if (fromEvent != null && fromEvent.isEditable && !fromEvent.isPassword) {
+            return fromEvent
+        }
+        val fromRoot = runCatching {
+            rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        }.getOrNull()
+        if (fromRoot != null && fromRoot.isEditable && !fromRoot.isPassword) {
+            return fromRoot
+        }
+        return null
+    }
+
+    private fun evaluateChatPillVisibility(
         app: QuickScreenTransApp,
         pkg: String,
         event: AccessibilityEvent
     ) {
-        val node = event.source ?: runCatching {
-            rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-        }.getOrNull()
-
-        if (node == null || !node.isEditable || node.isPassword) {
-            if (event.eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED) {
-                app.chatOverlayController.hide()
-            }
+        val settings = cachedSettings
+        if (!settings.chatTranslatorEnabled) {
+            app.chatOverlayController.hide()
             return
         }
 
-        // Cập nhật cache text mới nhất để dự phòng nếu node.text trả về null lúc bấm dịch
-        val nodeText = if (node.isShowingHintText) "" else node.text?.toString().orEmpty()
-        val eventText = event.text?.joinToString("").orEmpty()
-        val currentText = nodeText.ifBlank { eventText }
-        if (currentText.isNotBlank() && !node.isShowingHintText) {
-            lastEditableText = currentText
+        val editableNode = findFocusedEditableNode(event)
+        val imeOpen = isImeWindowVisible()
+
+        if (editableNode != null) {
+            lastEditableNode = editableNode
+            val nodeText = if (editableNode.isShowingHintText) "" else editableNode.text?.toString().orEmpty()
+            val eventText = if (event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) {
+                event.text.joinToString("")
+            } else {
+                ""
+            }
+            val currentText = nodeText.ifBlank { eventText }
+            if (currentText.isNotBlank() && !editableNode.isShowingHintText) {
+                lastEditableText = currentText
+            }
         }
 
-        if (chatDismissedForPackage == pkg) return
+        val shouldShow = (editableNode != null && (editableNode.isFocused || event.eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED || event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED)) || imeOpen
 
-        serviceScope.launch {
-            val settings = app.settingsRepository.getCurrentSettings()
-            if (!settings.chatTranslatorEnabled) {
-                app.chatOverlayController.hide()
-                return@launch
-            }
+        if (shouldShow) {
+            chatHideDebounceJob?.cancel()
+            chatHideDebounceJob = null
+            if (chatDismissedForPackage == pkg) return
             app.chatOverlayController.show(
                 pair = settings.chatLangPair,
                 mode = settings.defaultMode
             )
+        } else if (!isReplacingText && app.chatOverlayController.isShowing()) {
+            scheduleChatPillHide(app)
+        }
+    }
+
+    private fun scheduleChatPillHide(app: QuickScreenTransApp) {
+        if (isReplacingText) return
+        chatHideDebounceJob?.cancel()
+        chatHideDebounceJob = serviceScope.launch {
+            delay(CHAT_HIDE_DEBOUNCE_MS)
+            if (isReplacingText) return@launch
+            if (!isImeWindowVisible() && findFocusedEditableNode(null) == null) {
+                app.chatOverlayController.hide()
+            }
         }
     }
 
@@ -186,7 +254,7 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
         val app = application as? QuickScreenTransApp ?: return
         val focusedNode = runCatching {
             rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-        }.getOrNull()
+        }.getOrNull() ?: lastEditableNode
 
         if (focusedNode == null || !focusedNode.isEditable || focusedNode.isPassword) {
             Toast.makeText(
@@ -215,7 +283,6 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
         app.chatOverlayController.setLoading(true)
         serviceScope.launch {
             val settings = app.settingsRepository.getCurrentSettings()
-            // Chỉ đọc ngữ cảnh hội thoại phía trên khi đang ở chế độ AI và công tắc đang Bật
             val chatContext = if (mode == TranslationMode.DEEP_GEMINI && settings.chatContextEnabled) {
                 runCatching {
                     extractChatContextAbove(
@@ -252,22 +319,37 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
                         ).show()
                     }
 
+                    // Bật cờ tạm thời để bỏ qua các sự kiện focus/window giả khi thay text
+                    isReplacingText = true
+                    chatHideDebounceJob?.cancel()
+                    chatHideDebounceJob = null
+
                     val args = Bundle().apply {
                         putCharSequence(
                             AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
                             translated
                         )
                     }
-                    // Lấy lại focus node mới nhất đề phòng UI chat vừa re-render
                     val targetNode = runCatching {
                         rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
-                    }.getOrNull() ?: focusedNode
+                    }.getOrNull() ?: lastEditableNode ?: focusedNode
 
                     val replaced = runCatching {
                         targetNode.isEditable &&
                             !targetNode.isPassword &&
                             targetNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
                     }.getOrDefault(false)
+
+                    // Cập nhật lại node mới nhất và đảm bảo thanh dịch luôn hiển thị sẵn sàng
+                    lastEditableNode = runCatching {
+                        rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+                    }.getOrNull() ?: targetNode
+                    app.chatOverlayController.show(pair = pair, mode = mode)
+
+                    serviceScope.launch {
+                        delay(550L)
+                        isReplacingText = false
+                    }
 
                     if (replaced) {
                         val dstLabel = SupportedLanguages.displayName(targetLang)
@@ -296,6 +378,7 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
                     }
                 },
                 onFailure = { err ->
+                    isReplacingText = false
                     Toast.makeText(
                         this@ScreenCaptureAccessibilityService,
                         err.localizedMessage ?: "Lỗi dịch tin nhắn.",
@@ -312,6 +395,8 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         cancelPendingInternal()
+        chatHideDebounceJob?.cancel()
+        (application as? QuickScreenTransApp)?.chatOverlayController?.destroy()
         KeepAliveForegroundService.stop(this)
         if (activeRef?.get() === this) {
             activeRef = null
@@ -654,6 +739,7 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     companion object {
         private const val TAG = "QstAccessibility"
         private const val SCROLL_DEBOUNCE_MS = 500L
+        private const val CHAT_HIDE_DEBOUNCE_MS = 320L
         private const val MIN_SCREENSHOT_INTERVAL_MS = 1050L
         private const val MAX_CONTEXT_NODES = 250
         private const val MAX_CONTEXT_LINES = 10
