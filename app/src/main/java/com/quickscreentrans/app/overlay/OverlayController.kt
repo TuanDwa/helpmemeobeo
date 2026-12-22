@@ -5,11 +5,13 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Outline
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.RectF
-import android.graphics.RenderEffect
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -34,7 +36,6 @@ import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.OvershootInterpolator
 import android.widget.FrameLayout
-import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
@@ -47,15 +48,19 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Kiến trúc Multi-Window Overlay (v1.9.0):
- * - Thanh nổi giao diện Kính lỏng (Liquid Glass) kiểu Dynamic Island kéo dài / thu gọn 2 trạng thái.
- * - Hiệu ứng phản quang thủy tinh + RenderEffect blur (Android 12+) + HorizontalScrollView mượt + animation co giãn spring.
- * - Khóa chặt kích thước từng hộp dịch ôm sát boundingBox gốc từng dòng (Auto-size text xuống 9sp, ellipsize nếu tràn).
- * - Loại trừ nghiêm ngặt vùng StatusBar + Pill và vùng bàn phím ảo (IME) phía dưới.
+ * Kiến trúc Multi-Window Overlay (v2.0.0):
+ * - Thanh nổi Kính lỏng (Liquid Glass) kiểu Dynamic Island 2 hàng cân đối:
+ *   + Hàng 1: « | Nhanh | AI | Cuộn | Dừng | Copy | ✕ — cân chia trọng số vừa khít 100%, không cắt chữ.
+ *   + Hàng 2: Nút đổi nhanh cặp ngôn ngữ (Trung → Việt ⇄ / Anh → Việt ⇄) + trạng thái hiện tại.
+ * - Hiệu ứng kính mờ thật (FLAG_BLUR_BEHIND + blurBehindRadius trên Android 12+ / HyperOS),
+ *   gradient 3 lớp trong suốt ở tâm (~45-55% alpha), ánh phản quang xanh/trắng mép trên và viền kép 1dp.
+ * - Khóa chặt từng hộp bản dịch ôm sát boundingBox gốc, loại trừ StatusBar + Pill và bàn phím ảo (IME).
  */
 class OverlayController(
     private val appContext: Context,
+    initialSourceLang: String = "zh",
     private val onSwitchMode: (TranslationMode) -> Unit,
+    private val onToggleLangPair: (String) -> Unit,
     private val onToggleAutoScroll: (Boolean) -> Unit,
     private val onStopPause: () -> Unit,
     private val onDismissed: () -> Unit,
@@ -81,15 +86,18 @@ class OverlayController(
     private var btnAutoScroll: TextView? = null
     private var btnStop: TextView? = null
     private var copyBtn: TextView? = null
-    private var subPillRow: LinearLayout? = null
+    private var btnLangPair: TextView? = null
     private var statusBadge: TextView? = null
     private var loadingSpinner: ProgressBar? = null
     private var errorBanner: TextView? = null
 
     private var isIslandCollapsed: Boolean = false
     private var currentMode: TranslationMode = TranslationMode.FAST_MLKIT
+    private var currentSourceLang: String = if (initialSourceLang == "en") "en" else "zh"
     private var autoScrollEnabled: Boolean = false
     private var lastTranslatedText: String = ""
+
+    fun getCurrentMode(): TranslationMode = currentMode
 
     fun showLoading(mode: TranslationMode, statusMessage: String = "Đang dịch...") {
         mainHandler.post {
@@ -107,10 +115,10 @@ class OverlayController(
             pillRoot?.visibility = View.VISIBLE
             updateIslandVisibility()
             updateModeToggleVisuals(mode)
+            updateLangPairVisuals()
             updateAutoScrollVisuals(autoScrollEnabled)
-            subPillRow?.visibility = View.VISIBLE
             loadingSpinner?.visibility = View.VISIBLE
-            statusBadge?.text = if (mode == TranslationMode.DEEP_GEMINI) "Đang dịch Gemini AI..." else "Đang dịch..."
+            statusBadge?.text = if (mode == TranslationMode.DEEP_GEMINI) "Đang dịch AI..." else "Đang dịch..."
             errorBanner?.visibility = View.GONE
             errorBanner?.text = statusMessage
             copyBtn?.isEnabled = false
@@ -130,6 +138,7 @@ class OverlayController(
 
             updateIslandVisibility()
             updateModeToggleVisuals(result.mode)
+            updateLangPairVisuals()
             updateAutoScrollVisuals(autoScrollEnabled)
             loadingSpinner?.visibility = View.GONE
 
@@ -137,12 +146,11 @@ class OverlayController(
             val dstName = SupportedLanguages.displayName(result.targetLang)
             val timeSec = String.format("%.1fs", result.elapsedMs / 1000.0)
             if (result.isError) {
-                subPillRow?.visibility = View.GONE
+                statusBadge?.text = "Lỗi dịch"
                 errorBanner?.text = result.translatedText
                 errorBanner?.visibility = View.VISIBLE
                 removeBoxViewsInternal()
             } else {
-                subPillRow?.visibility = View.VISIBLE
                 statusBadge?.text = "$srcName → $dstName • $timeSec"
                 errorBanner?.visibility = View.GONE
                 attachBoxViewsInternal(
@@ -229,7 +237,7 @@ class OverlayController(
             btnAutoScroll = null
             btnStop = null
             copyBtn = null
-            subPillRow = null
+            btnLangPair = null
             statusBadge = null
             loadingSpinner = null
             errorBanner = null
@@ -249,13 +257,13 @@ class OverlayController(
     }
 
     /**
-     * Vùng loại trừ nghiêm ngặt phía trên màn hình (StatusBar + thanh Liquid Glass Dynamic Island + sub-pill)
+     * Vùng loại trừ nghiêm ngặt phía trên màn hình (StatusBar + thanh Liquid Glass 2 hàng + khoảng đệm)
      * để không bao giờ OCR hay vẽ hộp chữ đè lên thanh công cụ.
      */
     fun getTopExclusionPx(): Int {
         val statusBar = getStatusBarHeightPx()
         val measuredPill = pillRoot?.height ?: 0
-        return max(statusBar + dp(84), statusBar + measuredPill + dp(10))
+        return max(statusBar + dp(88), statusBar + measuredPill + dp(10))
     }
 
     fun getPillExclusionRect(): Rect? {
@@ -267,68 +275,40 @@ class OverlayController(
         if (pillRoot != null) return
 
         val screenW = windowManager.currentWindowMetrics.bounds.width()
-        val maxPillWidth = max(dp(220), screenW - dp(20))
+        val pillWidth = min(max(dp(280), screenW - dp(16)), dp(380))
 
         val topColumn = LinearLayout(appContext).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
         }
 
-        // === 1. Trạng thái KÉO DÀI (Elongated Liquid Glass Dynamic Island) ===
-        val expandedFrame = FrameLayout(appContext).apply {
-            minimumHeight = dp(50)
+        // === 1. Trạng thái KÉO DÀI (2-row Liquid Glass Dynamic Island — 0 cắt chữ) ===
+        val expandedGlass = LiquidGlassContainer(appContext, radiusDp = 24f).apply {
             elevation = dpF(16f)
-            background = createLiquidGlassBg()
-            outlineProvider = ViewOutlineProvider.BACKGROUND
-            clipToOutline = true
         }
 
-        // Lớp phản quang thủy tinh (specular highlight) ở mép trên bên trong thanh kính
-        val glassHighlight = View(appContext).apply {
-            background = GradientDrawable(
-                GradientDrawable.Orientation.TOP_BOTTOM,
-                intArrayOf(
-                    Color.parseColor("#33FFFFFF"),
-                    Color.parseColor("#0DFFFFFF"),
-                    Color.TRANSPARENT
-                )
-            )
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                runCatching {
-                    setRenderEffect(
-                        RenderEffect.createBlurEffect(dpF(10f), dpF(10f), Shader.TileMode.CLAMP)
-                    )
-                }
-            }
+        val twoRowContent = LinearLayout(appContext).apply {
+            orientation = LinearLayout.VERTICAL
         }
-        expandedFrame.addView(
-            glassHighlight,
-            FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(26),
-                Gravity.TOP
-            )
-        )
 
-        val pillRow = LinearLayout(appContext).apply {
+        // Hàng 1: « | Nhanh | AI | Cuộn | Dừng | Copy | ✕ (chia tỷ lệ vừa khít 100% chiều ngang)
+        val row1 = LinearLayout(appContext).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(7), dp(5), dp(7), dp(5))
+            setPadding(dp(5), dp(4), dp(5), dp(3))
         }
 
-        val collapseBtn = createIslandButton(
+        val collapseBtn = createRowButton(
             label = "«",
-            minWidthDp = 40,
-            bgHex = "#33FFFFFF",
-            textHex = "#E2E8F0"
+            bgHex = "#2EFFFFFF",
+            textHex = "#F8FAFC"
         ) {
             isIslandCollapsed = true
             updateIslandVisibility()
         }
 
-        btnFast = createIslandButton(
+        btnFast = createRowButton(
             label = "Nhanh",
-            minWidthDp = 60,
             bgHex = null,
             textHex = "#E2E8F0"
         ) {
@@ -339,9 +319,8 @@ class OverlayController(
             }
         }
 
-        btnDeep = createIslandButton(
+        btnDeep = createRowButton(
             label = "AI",
-            minWidthDp = 48,
             bgHex = null,
             textHex = "#E2E8F0"
         ) {
@@ -352,9 +331,8 @@ class OverlayController(
             }
         }
 
-        btnAutoScroll = createIslandButton(
+        btnAutoScroll = createRowButton(
             label = "Cuộn",
-            minWidthDp = 58,
             bgHex = null,
             textHex = "#E2E8F0"
         ) {
@@ -369,27 +347,24 @@ class OverlayController(
             Toast.makeText(appContext, msg, Toast.LENGTH_SHORT).show()
         }
 
-        btnStop = createIslandButton(
+        btnStop = createRowButton(
             label = "Dừng",
-            minWidthDp = 56,
-            bgHex = "#33FB7185",
+            bgHex = "#3DFB7185",
             textHex = "#FECDD3"
         ) {
             autoScrollEnabled = false
             updateAutoScrollVisuals(false)
             loadingSpinner?.visibility = View.GONE
             removeBoxViewsInternal()
-            subPillRow?.visibility = View.VISIBLE
             statusBadge?.text = "Đã tạm dừng"
             errorBanner?.visibility = View.GONE
             onStopPause()
             Toast.makeText(appContext, "Đã tạm dừng dịch", Toast.LENGTH_SHORT).show()
         }
 
-        copyBtn = createIslandButton(
+        copyBtn = createRowButton(
             label = "Copy",
-            minWidthDp = 58,
-            bgHex = "#D922D3EE",
+            bgHex = "#CC22D3EE",
             textHex = "#04101E"
         ) {
             if (lastTranslatedText.isNotBlank()) {
@@ -397,60 +372,132 @@ class OverlayController(
             }
         }
 
-        val closeBtn = createIslandButton(
+        val closeBtn = createRowButton(
             label = "✕",
-            minWidthDp = 44,
-            bgHex = "#66475569",
+            bgHex = "#52475569",
             textHex = "#F8FAFC"
         ) { dismiss() }
 
-        pillRow.addView(collapseBtn, buttonParams(6))
-        pillRow.addView(btnFast, buttonParams(6))
-        pillRow.addView(btnDeep, buttonParams(6))
-        pillRow.addView(btnAutoScroll, buttonParams(6))
-        pillRow.addView(btnStop, buttonParams(6))
-        pillRow.addView(copyBtn, buttonParams(6))
-        pillRow.addView(closeBtn, buttonParams(0))
+        row1.addView(collapseBtn, weightedButtonParams(0.70f, 3))
+        row1.addView(btnFast, weightedButtonParams(1.18f, 3))
+        row1.addView(btnDeep, weightedButtonParams(0.78f, 3))
+        row1.addView(btnAutoScroll, weightedButtonParams(1.05f, 3))
+        row1.addView(btnStop, weightedButtonParams(1.05f, 3))
+        row1.addView(copyBtn, weightedButtonParams(1.05f, 3))
+        row1.addView(closeBtn, weightedButtonParams(0.76f, 0))
 
-        val scrollWrapper = object : HorizontalScrollView(appContext) {
-            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val cappedSpec = MeasureSpec.makeMeasureSpec(maxPillWidth, MeasureSpec.AT_MOST)
-                super.onMeasure(cappedSpec, heightMeasureSpec)
-            }
-        }.apply {
-            isHorizontalScrollBarEnabled = false
-            overScrollMode = View.OVER_SCROLL_NEVER
-            isFillViewport = false
-            addView(
-                pillRow,
-                ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                )
-            )
+        // Đường kẻ mảnh phân cách 2 hàng
+        val divider = View(appContext).apply {
+            setBackgroundColor(Color.WHITE)
+            alpha = 0.16f
         }
 
-        expandedFrame.addView(
-            scrollWrapper,
-            FrameLayout.LayoutParams(
+        // Hàng 2: Nút đổi nhanh cặp ngôn ngữ + dải trạng thái mảnh đủ rộng
+        val row2 = LinearLayout(appContext).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(2), dp(10), dp(4))
+        }
+
+        btnLangPair = TextView(appContext).apply {
+            text = langPairLabel(currentSourceLang)
+            isSingleLine = true
+            maxLines = 1
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#E0F2FE"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(8), 0, dp(8), 0)
+            background = roundedBg("#2EFFFFFF", 999f)
+            attachSpringPress(this)
+            setOnClickListener {
+                currentSourceLang = if (currentSourceLang == "en") "zh" else "en"
+                updateLangPairVisuals()
+                onToggleLangPair(currentSourceLang)
+            }
+        }
+
+        val statusGroup = LinearLayout(appContext).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+        }
+
+        loadingSpinner = ProgressBar(appContext, null, android.R.attr.progressBarStyleSmall).apply {
+            isIndeterminate = true
+            visibility = View.GONE
+        }
+
+        statusBadge = TextView(appContext).apply {
+            text = "Sẵn sàng"
+            isSingleLine = true
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+        }
+
+        statusGroup.addView(
+            loadingSpinner,
+            LinearLayout.LayoutParams(dp(12), dp(12)).apply { marginEnd = dp(5) }
+        )
+        statusGroup.addView(
+            statusBadge,
+            LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER_VERTICAL
+                ViewGroup.LayoutParams.WRAP_CONTENT
             )
         )
-        expandedPillContainer = expandedFrame
+
+        row2.addView(
+            btnLangPair,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(24)
+            )
+        )
+        row2.addView(
+            statusGroup,
+            LinearLayout.LayoutParams(
+                0,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                1f
+            ).apply { marginStart = dp(8) }
+        )
+
+        twoRowContent.addView(
+            row1,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(40))
+        )
+        twoRowContent.addView(
+            divider,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)).apply {
+                marginStart = dp(12)
+                marginEnd = dp(12)
+            }
+        )
+        twoRowContent.addView(
+            row2,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(30))
+        )
+
+        expandedGlass.addView(
+            twoRowContent,
+            FrameLayout.LayoutParams(pillWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        expandedPillContainer = expandedGlass
 
         // === 2. Trạng thái THU GỌN (Compact Dynamic Island) ===
+        val compactGlass = LiquidGlassContainer(appContext, radiusDp = 999f).apply {
+            visibility = View.GONE
+            elevation = dpF(16f)
+        }
+
         val compactRow = LinearLayout(appContext).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            visibility = View.GONE
-            minimumHeight = dp(42)
-            setPadding(dp(12), dp(4), dp(6), dp(4))
-            background = createLiquidGlassBg()
-            elevation = dpF(16f)
-            outlineProvider = ViewOutlineProvider.BACKGROUND
-            clipToOutline = true
+            minimumHeight = dp(40)
+            setPadding(dp(12), dp(3), dp(6), dp(3))
         }
 
         val expandArea = LinearLayout(appContext).apply {
@@ -472,16 +519,15 @@ class OverlayController(
             isSingleLine = true
             maxLines = 1
             setTextColor(Color.parseColor("#F8FAFC"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setTypeface(typeface, Typeface.BOLD)
         }
         val expandHint = TextView(appContext).apply {
             text = "Mở »"
             isSingleLine = true
             maxLines = 1
-            setTextColor(Color.parseColor("#94A3B8"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setTypeface(typeface, Typeface.NORMAL)
+            setTextColor(Color.parseColor("#CBD5E1"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         }
 
         expandArea.addView(
@@ -503,13 +549,20 @@ class OverlayController(
             )
         )
 
-        val compactCloseBtn = createIslandButton(
-            label = "✕",
-            minWidthDp = 38,
-            bgHex = "#66475569",
-            textHex = "#F8FAFC",
-            heightDp = 34
-        ) { dismiss() }
+        val compactCloseBtn = TextView(appContext).apply {
+            text = "✕"
+            isSingleLine = true
+            maxLines = 1
+            gravity = Gravity.CENTER
+            minWidth = dp(36)
+            minimumWidth = dp(36)
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(typeface, Typeface.BOLD)
+            background = roundedBg("#52475569", 999f)
+            attachSpringPress(this)
+            setOnClickListener { dismiss() }
+        }
 
         compactRow.addView(
             expandArea,
@@ -522,72 +575,34 @@ class OverlayController(
             compactCloseBtn,
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                dp(34)
+                dp(32)
             )
         )
-        compactIslandContainer = compactRow
-
-        topColumn.addView(
-            expandedFrame,
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        )
-        topColumn.addView(
+        compactGlass.addView(
             compactRow,
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                dp(42)
-            )
-        )
-
-        // Sub-pill trạng thái nhỏ gọn nằm ngay dưới thanh kính
-        subPillRow = LinearLayout(appContext).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            visibility = View.GONE
-            setPadding(dp(10), dp(3), dp(10), dp(3))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dpF(999f)
-                setColor(Color.parseColor("#B80F172A"))
-                setStroke(dp(1), Color.parseColor("#33FFFFFF"))
-            }
-        }
-        loadingSpinner = ProgressBar(appContext, null, android.R.attr.progressBarStyleSmall).apply {
-            isIndeterminate = true
-            visibility = View.GONE
-        }
-        statusBadge = TextView(appContext).apply {
-            isSingleLine = true
-            maxLines = 1
-            setTextColor(Color.parseColor("#E2E8F0"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
-        }
-        subPillRow?.addView(
-            loadingSpinner,
-            LinearLayout.LayoutParams(dp(12), dp(12)).apply { marginEnd = dp(5) }
-        )
-        subPillRow?.addView(
-            statusBadge,
-            LinearLayout.LayoutParams(
+            FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
+        )
+        compactIslandContainer = compactGlass
+
+        topColumn.addView(
+            expandedGlass,
+            LinearLayout.LayoutParams(pillWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
         topColumn.addView(
-            subPillRow,
+            compactGlass,
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(4) }
+            )
         )
 
         errorBanner = TextView(appContext).apply {
             visibility = View.GONE
             setTextColor(Color.parseColor("#FFE4E6"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setPadding(dp(12), dp(7), dp(12), dp(7))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
@@ -616,11 +631,22 @@ class OverlayController(
             y = getStatusBarHeightPx() + dp(6)
         )
 
+        // Áp dụng làm mờ kính thật phía sau thanh công cụ (Android 12+ / HyperOS)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching {
+                if (windowManager.isCrossWindowBlurEnabled) {
+                    params.flags = params.flags or WindowManager.LayoutParams.FLAG_BLUR_BEHIND
+                    params.blurBehindRadius = dp(22)
+                }
+            }
+        }
+
         runCatching {
             windowManager.addView(topColumn, params)
             pillRoot = topColumn
             pillLayoutParams = params
             updateIslandVisibility()
+            updateLangPairVisuals()
         }.onFailure { err ->
             Toast.makeText(
                 appContext,
@@ -890,26 +916,10 @@ class OverlayController(
         }
     }
 
-    private fun createLiquidGlassBg(): GradientDrawable {
-        return GradientDrawable(
-            GradientDrawable.Orientation.TOP_BOTTOM,
-            intArrayOf(
-                Color.parseColor("#BF1E293B"),
-                Color.parseColor("#B30B1120")
-            )
-        ).apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dpF(999f)
-            setStroke(dp(1), Color.parseColor("#55FFFFFF"))
-        }
-    }
-
-    private fun createIslandButton(
+    private fun createRowButton(
         label: String,
-        minWidthDp: Int,
         bgHex: String?,
         textHex: String,
-        heightDp: Int = 40,
         onClick: () -> Unit
     ): TextView {
         return TextView(appContext).apply {
@@ -917,13 +927,10 @@ class OverlayController(
             isSingleLine = true
             maxLines = 1
             gravity = Gravity.CENTER
-            minWidth = dp(minWidthDp)
-            minimumWidth = dp(minWidthDp)
-            height = dp(heightDp)
             setTextColor(Color.parseColor(textHex))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dp(12), 0, dp(12), 0)
+            setPadding(dp(2), 0, dp(2), 0)
             background = if (bgHex != null) roundedBg(bgHex, 999f) else null
             attachSpringPress(this)
             setOnClickListener { onClick() }
@@ -952,6 +959,13 @@ class OverlayController(
             }
             false
         }
+    }
+
+    private fun langPairLabel(sourceLang: String): String =
+        if (sourceLang == "en") "Anh → Việt ⇄" else "Trung → Việt ⇄"
+
+    private fun updateLangPairVisuals() {
+        btnLangPair?.text = langPairLabel(currentSourceLang)
     }
 
     private fun updateModeToggleVisuals(activeMode: TranslationMode) {
@@ -1037,10 +1051,11 @@ class OverlayController(
         }
     }
 
-    private fun buttonParams(endDp: Int): LinearLayout.LayoutParams =
+    private fun weightedButtonParams(weight: Float, endDp: Int): LinearLayout.LayoutParams =
         LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            dp(40)
+            0,
+            dp(33),
+            weight
         ).apply {
             if (endDp > 0) marginEnd = dp(endDp)
         }
@@ -1063,6 +1078,116 @@ class OverlayController(
         private const val TAG = "OverlayController"
         private const val LONG_PRESS_COPY_MS = 500L
     }
+}
+
+/**
+ * Container Kính lỏng (Liquid Glass) nhiều lớp:
+ * - Nền gradient 3 điểm trong suốt hơn ở tâm (~45-55% alpha).
+ * - Lớp phản quang xanh/trắng nhẹ ở mép trên như mặt thủy tinh cong.
+ * - Viền kép mảnh 1dp chuyển sắc sáng #80FFFFFF (trên/trái) → #25FFFFFF (dưới/phải).
+ */
+private class LiquidGlassContainer(
+    context: Context,
+    private val radiusDp: Float
+) : FrameLayout(context) {
+
+    private val radiusPx = dpF(radiusDp)
+    private val strokeWidthPx = dpF(1f)
+    private val rectF = RectF()
+    private val clipPath = Path()
+
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = strokeWidthPx
+    }
+
+    init {
+        setWillNotDraw(false)
+        clipToOutline = true
+        outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                val r = min(radiusPx, min(view.width, view.height) * 0.5f)
+                outline.setRoundRect(0, 0, view.width, view.height, r)
+            }
+        }
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w <= 0 || h <= 0) return
+
+        val effectiveRadius = min(radiusPx, min(w, h) * 0.5f)
+        rectF.set(0f, 0f, w.toFloat(), h.toFloat())
+        clipPath.reset()
+        clipPath.addRoundRect(rectF, effectiveRadius, effectiveRadius, Path.Direction.CW)
+
+        fillPaint.shader = LinearGradient(
+            0f, 0f, 0f, h.toFloat(),
+            intArrayOf(
+                Color.parseColor("#881E293B"),
+                Color.parseColor("#730F172A"),
+                Color.parseColor("#8C0B1120")
+            ),
+            floatArrayOf(0f, 0.5f, 1f),
+            Shader.TileMode.CLAMP
+        )
+
+        sheenPaint.shader = LinearGradient(
+            0f, 0f, 0f, h * 0.58f,
+            intArrayOf(
+                Color.parseColor("#42E0F2FE"),
+                Color.parseColor("#14FFFFFF"),
+                Color.TRANSPARENT
+            ),
+            floatArrayOf(0f, 0.45f, 1f),
+            Shader.TileMode.CLAMP
+        )
+
+        rimPaint.shader = LinearGradient(
+            0f, 0f, w.toFloat(), h.toFloat(),
+            Color.parseColor("#80FFFFFF"),
+            Color.parseColor("#25FFFFFF"),
+            Shader.TileMode.CLAMP
+        )
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        if (width > 0 && height > 0) {
+            val effectiveRadius = min(radiusPx, min(width, height) * 0.5f)
+            canvas.drawRoundRect(rectF, effectiveRadius, effectiveRadius, fillPaint)
+            canvas.save()
+            canvas.clipPath(clipPath)
+            canvas.drawRect(0f, 0f, width.toFloat(), height * 0.58f, sheenPaint)
+            canvas.restore()
+        }
+        super.onDraw(canvas)
+    }
+
+    override fun dispatchDraw(canvas: Canvas) {
+        super.dispatchDraw(canvas)
+        if (width > 0 && height > 0) {
+            val half = strokeWidthPx * 0.5f
+            val r = min(radiusPx, min(width, height) * 0.5f)
+            canvas.drawRoundRect(
+                half,
+                half,
+                width - half,
+                height - half,
+                r,
+                r,
+                rimPaint
+            )
+        }
+    }
+
+    private fun dpF(value: Float): Float =
+        TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            value,
+            resources.displayMetrics
+        )
 }
 
 /**

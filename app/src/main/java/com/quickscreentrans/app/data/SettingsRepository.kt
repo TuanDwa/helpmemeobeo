@@ -36,7 +36,8 @@ class SettingsRepository(private val context: Context) {
     }
 
     val settingsFlow: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
-        val modeRaw = prefs[Keys.DEFAULT_MODE] ?: TranslationMode.FAST_MLKIT.name
+        val modeRaw = togglePrefs.getString(KEY_DEFAULT_MODE, TranslationMode.FAST_MLKIT.name)
+            ?: TranslationMode.FAST_MLKIT.name
         val mode = runCatching { TranslationMode.valueOf(modeRaw) }
             .getOrDefault(TranslationMode.FAST_MLKIT)
 
@@ -51,10 +52,15 @@ class SettingsRepository(private val context: Context) {
             storedModel
         }
 
+        val effectiveSourceLang =
+            togglePrefs.getString(KEY_SCREEN_SOURCE_LANG, null)
+                ?: prefs[Keys.SOURCE_LANG]
+                ?: "zh"
+
         AppSettings(
             geminiApiKey = prefs[Keys.GEMINI_API_KEY] ?: "",
             geminiModel = effectiveModel,
-            sourceLang = prefs[Keys.SOURCE_LANG] ?: "auto",
+            sourceLang = effectiveSourceLang,
             targetLang = prefs[Keys.TARGET_LANG] ?: "vi",
             defaultMode = mode,
             captureDelayMs = (prefs[Keys.CAPTURE_DELAY_MS] ?: 1000L).coerceIn(400L, 1500L),
@@ -77,7 +83,20 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
+    fun getScreenSourceLangSync(): String {
+        return togglePrefs.getString(KEY_SCREEN_SOURCE_LANG, "zh") ?: "zh"
+    }
+
+    fun setScreenSourceLangSync(code: String) {
+        togglePrefs.edit().putString(KEY_SCREEN_SOURCE_LANG, code).commit()
+    }
+
+    fun resetDefaultModeToFastSync() {
+        togglePrefs.edit().putString(KEY_DEFAULT_MODE, TranslationMode.FAST_MLKIT.name).commit()
+    }
+
     suspend fun updateSourceLang(code: String) {
+        setScreenSourceLangSync(code)
         context.settingsDataStore.edit { it[Keys.SOURCE_LANG] = code }
     }
 
@@ -86,6 +105,7 @@ class SettingsRepository(private val context: Context) {
     }
 
     suspend fun updateDefaultMode(mode: TranslationMode) {
+        togglePrefs.edit().putString(KEY_DEFAULT_MODE, mode.name).commit()
         context.settingsDataStore.edit { it[Keys.DEFAULT_MODE] = mode.name }
     }
 
@@ -120,5 +140,7 @@ class SettingsRepository(private val context: Context) {
     companion object {
         private const val CHAT_TOGGLE_PREFS = "qst_chat_toggle"
         private const val KEY_IS_CHAT_TRANSLATE_ENABLED = "isChatTranslateEnabled"
+        private const val KEY_SCREEN_SOURCE_LANG = "screenSourceLang"
+        private const val KEY_DEFAULT_MODE = "defaultTranslationMode"
     }
 }

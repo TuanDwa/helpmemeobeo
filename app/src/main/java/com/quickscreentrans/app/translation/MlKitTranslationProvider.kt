@@ -165,6 +165,29 @@ class MlKitTranslationProvider {
                 )
             }
 
+            if (!autoMode) {
+                if (blockSource == TranslateLanguage.ENGLISH &&
+                    !block.text.any { it in 'a'..'z' || it in 'A'..'Z' }
+                ) {
+                    return@map TranslatedBlock(
+                        id = block.id,
+                        originalText = block.text,
+                        translatedText = block.text,
+                        boundingBox = Rect(block.boundingBox),
+                        isDarkBackground = block.isDarkBackground
+                    )
+                }
+                if (blockSource == TranslateLanguage.CHINESE && !containsCjk(block.text)) {
+                    return@map TranslatedBlock(
+                        id = block.id,
+                        originalText = block.text,
+                        translatedText = block.text,
+                        boundingBox = Rect(block.boundingBox),
+                        isDarkBackground = block.isDarkBackground
+                    )
+                }
+            }
+
             val cacheKey = "$blockSource:$mlTarget:${block.text}"
             val cached = translationCache.get(cacheKey)
             val translated = if (cached != null) {

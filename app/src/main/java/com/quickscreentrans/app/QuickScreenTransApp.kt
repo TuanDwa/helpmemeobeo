@@ -37,11 +37,20 @@ class QuickScreenTransApp : Application() {
         super.onCreate()
         CrashLogger.install(this)
         settingsRepository = SettingsRepository(this)
+        // Luôn đặt mặc định khi khởi động app/service là chế độ "Nhanh" (ML Kit offline)
+        settingsRepository.resetDefaultModeToFastSync()
+        appScope.launch {
+            settingsRepository.updateDefaultMode(TranslationMode.FAST_MLKIT)
+        }
         translationEngine = TranslationEngine()
         overlayController = OverlayController(
             appContext = this,
+            initialSourceLang = settingsRepository.getScreenSourceLangSync(),
             onSwitchMode = { newMode ->
                 retranslateOnOverlay(newMode)
+            },
+            onToggleLangPair = { newSourceLang ->
+                switchScreenLangPair(newSourceLang)
             },
             onToggleAutoScroll = { enabled ->
                 isAutoScrollEnabled = enabled
@@ -71,10 +80,8 @@ class QuickScreenTransApp : Application() {
                     settingsRepository.updateChatLangPair(newPair)
                 }
             },
-            onToggleMode = { newMode ->
-                appScope.launch {
-                    settingsRepository.updateDefaultMode(newMode)
-                }
+            onToggleMode = { _ ->
+                // Không ghi đè chế độ mặc định dịch màn hình (luôn giữ mặc định Nhanh)
             },
             onTranslateClick = { pair, mode ->
                 ScreenCaptureAccessibilityService.requestTranslateFocusedInput(pair, mode)
@@ -93,6 +100,16 @@ class QuickScreenTransApp : Application() {
         }
         appScope.launch {
             settingsRepository.updateChatTranslatorEnabled(enabled)
+        }
+    }
+
+    private fun switchScreenLangPair(newSourceLang: String) {
+        settingsRepository.setScreenSourceLangSync(newSourceLang)
+        appScope.launch {
+            settingsRepository.updateSourceLang(newSourceLang)
+            settingsRepository.updateTargetLang("vi")
+            val mode = overlayController.getCurrentMode()
+            retranslateOnOverlay(mode)
         }
     }
 

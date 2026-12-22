@@ -499,7 +499,7 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     fun captureAndTranslate() {
         cancelPendingInternal()
         serviceScope.launch {
-            captureAndTranslateInternal(isAutoScroll = false, forceMode = null)
+            captureAndTranslateInternal(isAutoScroll = false, forceMode = TranslationMode.FAST_MLKIT)
         }
     }
 
@@ -544,7 +544,13 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     }
 
     private fun shouldIgnorePackageSwitch(pkg: String): Boolean {
-        return pkg == "com.android.systemui" ||
+        return pkg == packageName ||
+            pkg == "com.android.systemui" ||
+            pkg == "com.miui.screenshot" ||
+            pkg == "com.xiaomi.misettings" ||
+            pkg == "com.miui.securitycenter" ||
+            pkg == "com.miui.notification" ||
+            pkg.contains("screenshot", ignoreCase = true) ||
             pkg.contains("inputmethod", ignoreCase = true) ||
             pkg.contains("gboard", ignoreCase = true) ||
             pkg.contains("sogou", ignoreCase = true) ||
