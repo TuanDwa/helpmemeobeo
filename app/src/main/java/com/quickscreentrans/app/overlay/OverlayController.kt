@@ -15,7 +15,6 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -52,9 +51,9 @@ import kotlin.math.min
  * - Thanh nổi Kính lỏng (Liquid Glass) kiểu Dynamic Island 2 hàng cân đối:
  *   + Hàng 1: « | Nhanh | AI | Cuộn | Dừng | Copy | ✕ — cân chia trọng số vừa khít 100%, không cắt chữ.
  *   + Hàng 2: Nút đổi nhanh cặp ngôn ngữ (Trung → Việt ⇄ / Anh → Việt ⇄) + trạng thái hiện tại.
- * - Hiệu ứng kính mờ thật (FLAG_BLUR_BEHIND + blurBehindRadius trên Android 12+ / HyperOS),
- *   gradient 3 lớp trong suốt ở tâm (~45-55% alpha), ánh phản quang xanh/trắng mép trên và viền kép 1dp.
- * - Khóa chặt từng hộp bản dịch ôm sát boundingBox gốc, loại trừ StatusBar + Pill và bàn phím ảo (IME).
+ * - Hiệu ứng Kính lỏng (Liquid Glass) dùng gradient bán trong suốt (~68-76% alpha), ánh phản quang xanh/trắng
+ *   mép trên, viền kép 1dp và bóng đổ elevation — không làm mờ toàn màn hình phía sau.
+ * - Các hộp bản dịch mặc định bật FLAG_NOT_TOUCHABLE để cảm ứng & cuộn đi xuyên 100% xuống app bên dưới.
  */
 class OverlayController(
     private val appContext: Context,
@@ -631,16 +630,6 @@ class OverlayController(
             y = getStatusBarHeightPx() + dp(6)
         )
 
-        // Áp dụng làm mờ kính thật phía sau thanh công cụ (Android 12+ / HyperOS)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            runCatching {
-                if (windowManager.isCrossWindowBlurEnabled) {
-                    params.flags = params.flags or WindowManager.LayoutParams.FLAG_BLUR_BEHIND
-                    params.blurBehindRadius = dp(22)
-                }
-            }
-        }
-
         runCatching {
             windowManager.addView(topColumn, params)
             pillRoot = topColumn
@@ -856,7 +845,10 @@ class OverlayController(
                 gravity = Gravity.TOP or Gravity.START,
                 x = left.toInt(),
                 y = top.toInt()
-            )
+            ).apply {
+                // Để các hộp chữ dịch hoàn toàn xuyên chạm (pass-through) xuống Taobao / app bên dưới
+                flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            }
 
             runCatching {
                 windowManager.addView(boxView, params)
@@ -904,8 +896,7 @@ class OverlayController(
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             this.gravity = gravity
@@ -1126,9 +1117,9 @@ private class LiquidGlassContainer(
         fillPaint.shader = LinearGradient(
             0f, 0f, 0f, h.toFloat(),
             intArrayOf(
-                Color.parseColor("#881E293B"),
-                Color.parseColor("#730F172A"),
-                Color.parseColor("#8C0B1120")
+                Color.parseColor("#BA1E293B"),
+                Color.parseColor("#AD0F172A"),
+                Color.parseColor("#C20B1120")
             ),
             floatArrayOf(0f, 0.5f, 1f),
             Shader.TileMode.CLAMP
@@ -1137,7 +1128,7 @@ private class LiquidGlassContainer(
         sheenPaint.shader = LinearGradient(
             0f, 0f, 0f, h * 0.58f,
             intArrayOf(
-                Color.parseColor("#42E0F2FE"),
+                Color.parseColor("#40E0F2FE"),
                 Color.parseColor("#14FFFFFF"),
                 Color.TRANSPARENT
             ),
