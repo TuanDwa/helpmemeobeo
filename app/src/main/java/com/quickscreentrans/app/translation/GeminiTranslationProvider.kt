@@ -112,13 +112,14 @@ class GeminiTranslationProvider {
         }
 
         val blockLines = blocks.joinToString("\n") { b ->
-            val singleLine = b.text.replace("\n", " / ").take(260)
+            val singleLine = b.text.replace("\n", " ").take(260)
             "[${b.id}] $singleLine"
         }
 
         val prompt = """
             Bạn là chuyên gia dịch màn hình điện thoại sang tiếng $targetName ($sourceHint).
             Dựa vào ảnh chụp màn hình và danh sách khối chữ OCR đánh số bên dưới, hãy dịch từng khối ngắn gọn, tự nhiên, đúng ngữ cảnh giao tiếp thực tế và mua sắm Trung Quốc (Taobao, Tmall, 得物 Dewu, Pinduoduo, 1688, WeChat: giá tệ, voucher, size, màu, phí ship, nút bấm).
+            Dịch thật ngắn gọn, súc tích để vừa khít khung chữ gốc, không dùng dấu '/' nối các mục khác nhau.
             Trả về DUY NHẤT JSON đúng cấu trúc sau (giữ nguyên id, không thêm markdown):
             {"items":[{"id":0,"t":"bản dịch ngắn gọn"}]}
 

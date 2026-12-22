@@ -185,6 +185,21 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
         }.getOrDefault(false)
     }
 
+    private fun getImeExclusionTopPx(screenHeightPx: Int): Int? {
+        if (screenHeightPx <= 0) return null
+        val imeWindow = runCatching {
+            windows?.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+        }.getOrNull() ?: return null
+        val rect = Rect()
+        runCatching { imeWindow.getBoundsInScreen(rect) }
+        return if (!rect.isEmpty && rect.top in 1 until screenHeightPx) {
+            rect.top
+        } else {
+            // Dự phòng khi IME đang mở nhưng ROM không trả boundsInScreen: loại 40% phía dưới
+            (screenHeightPx * 0.60f).toInt()
+        }
+    }
+
     private fun findFocusedEditableNode(event: AccessibilityEvent?): AccessibilityNodeInfo? {
         val fromEvent = event?.source
         if (fromEvent != null && fromEvent.isEditable && !fromEvent.isPassword) {
@@ -657,6 +672,9 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
         lastScreenshotElapsedMs = SystemClock.elapsedRealtime()
         val myGeneration = ++captureGeneration
         val effectiveMode = forceMode ?: settings.defaultMode
+        val screenH = resources.displayMetrics.heightPixels
+        val imeTopScreenPx = getImeExclusionTopPx(screenH)
+        val hasFocusedInput = imeTopScreenPx != null || findFocusedEditableNode(null) != null
 
         try {
             takeScreenshot(
@@ -713,15 +731,25 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
 
                         serviceScope.launch {
                             try {
+                                val imeTopBitmapPx = if (imeTopScreenPx != null && screenH > 0) {
+                                    (imeTopScreenPx.toFloat() * softwareBitmap.height / screenH.toFloat()).toInt()
+                                } else {
+                                    null
+                                }
                                 val result = app.translationEngine.translateNewCapture(
                                     bitmap = softwareBitmap,
                                     settings = settings,
                                     excludeTopPx = topExclusionPx,
                                     excludeRect = pillExclusion,
+                                    excludeBottomPx = imeTopBitmapPx,
+                                    filterSingleBottomKeys = hasFocusedInput,
                                     forceMode = forceMode
                                 )
                                 if (myGeneration == captureGeneration && app.overlayController.isShowing()) {
-                                    app.overlayController.showResult(result)
+                                    app.overlayController.showResult(
+                                        result = result,
+                                        excludeBottomScreenPx = imeTopScreenPx
+                                    )
                                 }
                             } catch (err: Throwable) {
                                 Log.e(TAG, "Lỗi luồng dịch ảnh chụp màn hình", err)

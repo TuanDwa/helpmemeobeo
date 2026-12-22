@@ -27,6 +27,8 @@ class TranslationEngine(
         settings: AppSettings,
         excludeTopPx: Int = 0,
         excludeRect: Rect? = null,
+        excludeBottomPx: Int? = null,
+        filterSingleBottomKeys: Boolean = false,
         forceMode: TranslationMode? = null
     ): TranslationResult {
         val startMs = SystemClock.elapsedRealtime()
@@ -44,7 +46,9 @@ class TranslationEngine(
                 val blocks = mlKitProvider.extractBlocks(
                     bitmap = bitmap,
                     excludeTopPx = excludeTopPx,
-                    excludeRect = excludeRect
+                    excludeRect = excludeRect,
+                    excludeBottomPx = excludeBottomPx,
+                    filterSingleBottomKeys = filterSingleBottomKeys
                 )
                 session.ocrBlocks = blocks
                 session.ocrText = blocks.joinToString("\n") { it.text }

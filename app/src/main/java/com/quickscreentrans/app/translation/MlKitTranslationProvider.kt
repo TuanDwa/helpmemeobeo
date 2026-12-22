@@ -21,6 +21,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
@@ -51,50 +52,45 @@ class MlKitTranslationProvider {
     suspend fun extractBlocks(
         bitmap: Bitmap,
         excludeTopPx: Int = 0,
-        excludeRect: Rect? = null
+        excludeRect: Rect? = null,
+        excludeBottomPx: Int? = null,
+        filterSingleBottomKeys: Boolean = false
     ): List<OcrBlock> = withContext(Dispatchers.Default) {
         if (bitmap.isRecycled) return@withContext emptyList()
         val image = InputImage.fromBitmap(bitmap, 0)
         val result = recognizer.process(image).await()
 
-        val rawBlocks = mutableListOf<OcrBlock>()
+        val rawLines = mutableListOf<OcrBlock>()
         var tempId = 0
-        val tallThreshold = (bitmap.height * 0.25f).toInt()
 
         for (block in result.textBlocks) {
-            val blockBox = block.boundingBox ?: continue
-            val blockText = block.text.trim()
-            if (!isMeaningfulText(blockText)) continue
-
-            if (block.lines.size > 4 && blockBox.height() > tallThreshold) {
-                for (line in block.lines) {
-                    val lineBox = line.boundingBox ?: continue
-                    val lineText = line.text.trim()
-                    if (!isMeaningfulText(lineText)) continue
-                    if (shouldExcludeBox(lineBox, excludeTopPx, excludeRect)) continue
-                    rawBlocks.add(
-                        OcrBlock(
-                            id = tempId++,
-                            text = lineText,
-                            boundingBox = Rect(lineBox),
-                            isDarkBackground = sampleIsDarkBackground(bitmap, lineBox)
-                        )
+            for (line in block.lines) {
+                val lineBox = line.boundingBox ?: continue
+                val lineText = line.text.trim()
+                if (!isMeaningfulText(lineText)) continue
+                if (
+                    shouldExcludeBox(
+                        box = lineBox,
+                        bitmapHeight = bitmap.height,
+                        excludeTopPx = excludeTopPx,
+                        excludeRect = excludeRect,
+                        excludeBottomPx = excludeBottomPx,
+                        filterSingleBottomKeys = filterSingleBottomKeys,
+                        text = lineText
                     )
-                }
-            } else {
-                if (shouldExcludeBox(blockBox, excludeTopPx, excludeRect)) continue
-                rawBlocks.add(
+                ) continue
+                rawLines.add(
                     OcrBlock(
                         id = tempId++,
-                        text = blockText,
-                        boundingBox = Rect(blockBox),
-                        isDarkBackground = sampleIsDarkBackground(bitmap, blockBox)
+                        text = lineText,
+                        boundingBox = Rect(lineBox),
+                        isDarkBackground = sampleIsDarkBackground(bitmap, lineBox)
                     )
                 )
             }
         }
 
-        val merged = mergeNearbyBlocks(rawBlocks, bitmap.height)
+        val merged = mergeTightVerticalLines(rawLines)
         val capped = if (merged.size > MAX_OVERLAY_BLOCKS) {
             merged
                 .sortedByDescending { b ->
@@ -276,9 +272,27 @@ class MlKitTranslationProvider {
         }
     }
 
-    private fun shouldExcludeBox(box: Rect, excludeTopPx: Int, excludeRect: Rect?): Boolean {
+    private fun shouldExcludeBox(
+        box: Rect,
+        bitmapHeight: Int,
+        excludeTopPx: Int,
+        excludeRect: Rect?,
+        excludeBottomPx: Int?,
+        filterSingleBottomKeys: Boolean,
+        text: String
+    ): Boolean {
         if (excludeTopPx > 0 && box.bottom <= excludeTopPx) return true
         if (excludeTopPx > 0 && box.centerY() < excludeTopPx * 0.85f) return true
+        if (excludeBottomPx != null && excludeBottomPx > 0) {
+            if (box.bottom > excludeBottomPx || box.top >= excludeBottomPx) return true
+        }
+        if (filterSingleBottomKeys &&
+            box.top >= (bitmapHeight * 0.60f).toInt() &&
+            text.trim().length <= 1 &&
+            !containsCjk(text)
+        ) {
+            return true
+        }
         if (excludeRect != null && !excludeRect.isEmpty) {
             val intersection = Rect()
             if (intersection.setIntersect(box, excludeRect)) {
@@ -293,15 +307,14 @@ class MlKitTranslationProvider {
     }
 
     /**
-     * Gom nhóm các dòng chữ nằm sát nhau trong cùng một cột và cùng kiểu nền sáng/tối
-     * để hạn chế khung rời rạc trên giao diện Taobao / 得物.
+     * Chỉ gộp tối đa 2 dòng sát nhau theo đúng chiều dọc khi cùng cỡ chữ, cùng lề trái và cùng kiểu nền
+     * để giữ sát boundingBox gốc, tuyệt đối không gom tràn lan nhiều mục trên Taobao.
      */
-    private fun mergeNearbyBlocks(blocks: List<OcrBlock>, bitmapHeight: Int): List<OcrBlock> {
+    private fun mergeTightVerticalLines(blocks: List<OcrBlock>): List<OcrBlock> {
         if (blocks.size <= 1) return blocks
         val sorted = blocks.sortedWith(
             compareBy<OcrBlock> { it.boundingBox.top }.thenBy { it.boundingBox.left }
         )
-        val maxMergedHeight = (bitmapHeight * 0.24f).toInt().coerceAtLeast(120)
         val result = mutableListOf<OcrBlock>()
 
         for (candidate in sorted) {
@@ -309,19 +322,26 @@ class MlKitTranslationProvider {
             for (i in result.indices) {
                 val existing = result[i]
                 if (existing.isDarkBackground != candidate.isDarkBackground) continue
+                if (existing.text.count { it == '\n' } >= 1) continue
 
                 val a = existing.boundingBox
                 val b = candidate.boundingBox
+
+                val heightRatio = min(a.height(), b.height()).toFloat() /
+                    max(1, max(a.height(), b.height())).toFloat()
+                if (heightRatio < 0.70f) continue
+
                 val overlapW = min(a.right, b.right) - max(a.left, b.left)
                 val minW = max(1, min(a.width(), b.width()))
                 val overlapRatio = overlapW.toFloat() / minW.toFloat()
-                if (overlapRatio < 0.50f) continue
+                if (overlapRatio < 0.65f) continue
 
-                val verticalGap = max(0, b.top - a.bottom)
                 val refLineH = max(12, min(a.height(), b.height()))
-                val maxGap = min((refLineH * 0.9f).toInt(), 44)
-                val alreadyTouching = b.top <= a.bottom + maxGap && b.bottom >= a.top - maxGap
-                if (!alreadyTouching || verticalGap > maxGap) continue
+                if (abs(a.left - b.left) > max(18, (refLineH * 0.8f).toInt())) continue
+
+                if (b.top < a.bottom - (refLineH * 0.25f).toInt()) continue
+                val verticalGap = max(0, b.top - a.bottom)
+                if (verticalGap > min((refLineH * 0.45f).toInt(), 20)) continue
 
                 val union = Rect(
                     min(a.left, b.left),
@@ -329,7 +349,7 @@ class MlKitTranslationProvider {
                     max(a.right, b.right),
                     max(a.bottom, b.bottom)
                 )
-                if (union.height() > maxMergedHeight) continue
+                if (union.height() > (refLineH * 2.6f).toInt()) continue
 
                 result[i] = existing.copy(
                     text = "${existing.text}\n${candidate.text}",
@@ -418,6 +438,6 @@ class MlKitTranslationProvider {
     }
 
     companion object {
-        private const val MAX_OVERLAY_BLOCKS = 40
+        private const val MAX_OVERLAY_BLOCKS = 55
     }
 }
