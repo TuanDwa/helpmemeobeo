@@ -62,7 +62,7 @@ class ScreenTranslateTileService : TileService() {
             ScreenCaptureAccessibilityService.isConnected()
 
         tile.state = if (ready) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
-        tile.label = "Dịch nhanh"
+        tile.label = "Dịch màn hình"
         tile.subtitle = if (ready) "Sẵn sàng" else "Cần cấp quyền"
         tile.updateTile()
     }

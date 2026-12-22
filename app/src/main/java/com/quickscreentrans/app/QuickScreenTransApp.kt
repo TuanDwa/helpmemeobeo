@@ -1,9 +1,11 @@
 package com.quickscreentrans.app
 
 import android.app.Application
+import com.quickscreentrans.app.data.CircleChatHistoryStore
 import com.quickscreentrans.app.data.SettingsRepository
 import com.quickscreentrans.app.data.TranslationMode
 import com.quickscreentrans.app.overlay.ChatOverlayController
+import com.quickscreentrans.app.overlay.CircleToAskOverlayController
 import com.quickscreentrans.app.overlay.OverlayController
 import com.quickscreentrans.app.service.ScreenCaptureAccessibilityService
 import com.quickscreentrans.app.translation.TranslationEngine
@@ -17,6 +19,15 @@ class QuickScreenTransApp : Application() {
 
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
+    // 3 cờ trạng thái độc lập để các chế độ không chồng chéo nhau
+    @Volatile
+    var isScreenTranslateActive: Boolean = false
+        private set
+
+    @Volatile
+    var isCircleModeActive: Boolean = false
+        private set
+
     @Volatile
     var isAutoScrollEnabled: Boolean = false
         private set
@@ -25,11 +36,22 @@ class QuickScreenTransApp : Application() {
     var isTranslationPaused: Boolean = false
         private set
 
+    fun setScreenTranslateActive(active: Boolean) {
+        isScreenTranslateActive = active
+    }
+
+    fun setCircleModeActive(active: Boolean) {
+        isCircleModeActive = active
+    }
+
     fun setTranslationPaused(paused: Boolean) {
         isTranslationPaused = paused
     }
 
     lateinit var settingsRepository: SettingsRepository
+        private set
+
+    lateinit var circleChatHistoryStore: CircleChatHistoryStore
         private set
 
     lateinit var translationEngine: TranslationEngine
@@ -41,10 +63,14 @@ class QuickScreenTransApp : Application() {
     lateinit var chatOverlayController: ChatOverlayController
         private set
 
+    lateinit var circleToAskOverlayController: CircleToAskOverlayController
+        private set
+
     override fun onCreate() {
         super.onCreate()
         CrashLogger.install(this)
         settingsRepository = SettingsRepository(this)
+        circleChatHistoryStore = CircleChatHistoryStore(this)
         // Luôn đặt mặc định khi khởi động app/service là chế độ "Nhanh" (ML Kit offline)
         settingsRepository.resetDefaultModeToFastSync()
         appScope.launch {
@@ -80,6 +106,7 @@ class QuickScreenTransApp : Application() {
                 ScreenCaptureAccessibilityService.cancelPendingAutoScroll()
             },
             onDismissed = {
+                isScreenTranslateActive = false
                 isTranslationPaused = false
                 isAutoScrollEnabled = false
                 ScreenCaptureAccessibilityService.cancelPendingAutoScroll()
@@ -107,6 +134,45 @@ class QuickScreenTransApp : Application() {
             onUserDismiss = {
                 setChatTranslatorEnabled(false)
                 ScreenCaptureAccessibilityService.clearChatStateOnDisable()
+            }
+        )
+
+        circleToAskOverlayController = CircleToAskOverlayController(
+            appContext = this,
+            historyStore = circleChatHistoryStore,
+            encodeCropToBase64 = { bmp ->
+                translationEngine.encodeCroppedBitmapToBase64Jpeg(bmp)
+            },
+            onSendQuestion = { croppedJpegBase64, question, onComplete ->
+                appScope.launch {
+                    val settings = settingsRepository.getCurrentSettings()
+                    val priorHistory = circleChatHistoryStore.loadHistory()
+                    circleChatHistoryStore.appendTurn(
+                        role = "user",
+                        text = question,
+                        hasImage = !croppedJpegBase64.isNullOrBlank()
+                    )
+                    val result = translationEngine.askCircleQuestion(
+                        croppedJpegBase64 = croppedJpegBase64,
+                        question = question,
+                        history = priorHistory,
+                        settings = settings
+                    )
+                    result.onSuccess { reply ->
+                        circleChatHistoryStore.appendTurn(
+                            role = "model",
+                            text = reply,
+                            hasImage = false
+                        )
+                    }
+                    onComplete(result)
+                }
+            },
+            onClosed = {
+                isCircleModeActive = false
+                if (isScreenTranslateActive && overlayController.isShowing()) {
+                    overlayController.setPillVisible(true)
+                }
             }
         )
     }

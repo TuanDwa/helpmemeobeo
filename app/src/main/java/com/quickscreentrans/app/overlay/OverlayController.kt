@@ -3,16 +3,13 @@ package com.quickscreentrans.app.overlay
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.LinearGradient
-import android.graphics.Outline
 import android.graphics.Paint
-import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.RectF
-import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
@@ -30,7 +27,6 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
-import android.view.ViewOutlineProvider
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.animation.OvershootInterpolator
@@ -75,8 +71,8 @@ class OverlayController(
     private var pillLayoutParams: WindowManager.LayoutParams? = null
     private val boxViews = mutableListOf<View>()
 
-    private var expandedPillContainer: View? = null
-    private var compactIslandContainer: View? = null
+    private var expandedPillContainer: LiquidGlassFrameLayout? = null
+    private var compactIslandContainer: LiquidGlassFrameLayout? = null
     private var compactModeLabel: TextView? = null
     private var compactScrollDot: View? = null
 
@@ -247,9 +243,43 @@ class OverlayController(
         }
     }
 
+    fun updatePillBackdrop(fullScreenshot: Bitmap?) {
+        if (fullScreenshot == null || fullScreenshot.isRecycled) return
+        val strip = runCatching {
+            val bounds = windowManager.currentWindowMetrics.bounds
+            val screenW = bounds.width().coerceAtLeast(1)
+            val screenH = bounds.height().coerceAtLeast(1)
+            val scaleX = fullScreenshot.width.toFloat() / screenW.toFloat()
+            val scaleY = fullScreenshot.height.toFloat() / screenH.toFloat()
+            val pillTop = (getStatusBarHeightPx() + dp(6))
+            val pillH = max(dp(72), pillRoot?.height ?: dp(72))
+            val cropTop = (pillTop * scaleY).toInt().coerceIn(0, (fullScreenshot.height - 2).coerceAtLeast(0))
+            val cropH = (pillH * scaleY).toInt().coerceIn(1, (fullScreenshot.height - cropTop).coerceAtLeast(1))
+            val cropW = (min(screenW - dp(16), dp(380)) * scaleX).toInt().coerceIn(1, fullScreenshot.width)
+            val cropLeft = ((fullScreenshot.width - cropW) / 2).coerceAtLeast(0)
+            val rawStrip = Bitmap.createBitmap(fullScreenshot, cropLeft, cropTop, cropW, cropH)
+            val scaledW = 240
+            val scaledH = max(24, (cropH.toFloat() * scaledW / cropW.toFloat()).toInt())
+            val small = Bitmap.createScaledBitmap(rawStrip, scaledW, scaledH, true)
+            if (small !== rawStrip) rawStrip.recycle()
+            small
+        }.getOrNull() ?: return
+
+        mainHandler.post {
+            val expanded = expandedPillContainer
+            if (expanded != null) {
+                expanded.setBackdropBitmap(strip)
+            } else if (!strip.isRecycled) {
+                strip.recycle()
+            }
+        }
+    }
+
     fun dismiss() {
         mainHandler.post {
             removeBoxViewsInternal()
+            expandedPillContainer?.releaseBackdrop()
+            compactIslandContainer?.releaseBackdrop()
             val pill = pillRoot
             if (pill != null) {
                 safeRemoveView(pill)
@@ -312,7 +342,7 @@ class OverlayController(
         }
 
         // === 1. Trạng thái KÉO DÀI (2-row Liquid Glass Dynamic Island — 0 cắt chữ) ===
-        val expandedGlass = LiquidGlassContainer(appContext, radiusDp = 24f).apply {
+        val expandedGlass = LiquidGlassFrameLayout(appContext, radiusDp = 24f).apply {
             elevation = dpF(16f)
         }
 
@@ -415,10 +445,9 @@ class OverlayController(
         row1.addView(copyBtn, weightedButtonParams(1.05f, 3))
         row1.addView(closeBtn, weightedButtonParams(0.76f, 0))
 
-        // Đường kẻ mảnh phân cách 2 hàng
+        // Đường kẻ mảnh phân cách 2 hàng (#28FFFFFF)
         val divider = View(appContext).apply {
-            setBackgroundColor(Color.WHITE)
-            alpha = 0.16f
+            setBackgroundColor(Color.parseColor("#28FFFFFF"))
         }
 
         // Hàng 2: Nút đổi nhanh cặp ngôn ngữ + dải trạng thái mảnh đủ rộng
@@ -517,7 +546,7 @@ class OverlayController(
         expandedPillContainer = expandedGlass
 
         // === 2. Trạng thái THU GỌN (Compact Dynamic Island) ===
-        val compactGlass = LiquidGlassContainer(appContext, radiusDp = 999f).apply {
+        val compactGlass = LiquidGlassFrameLayout(appContext, radiusDp = 999f).apply {
             visibility = View.GONE
             elevation = dpF(16f)
         }
@@ -1099,116 +1128,6 @@ class OverlayController(
         private const val TAG = "OverlayController"
         private const val LONG_PRESS_COPY_MS = 500L
     }
-}
-
-/**
- * Container Kính lỏng (Liquid Glass) nhiều lớp:
- * - Nền gradient 3 điểm trong suốt hơn ở tâm (~45-55% alpha).
- * - Lớp phản quang xanh/trắng nhẹ ở mép trên như mặt thủy tinh cong.
- * - Viền kép mảnh 1dp chuyển sắc sáng #80FFFFFF (trên/trái) → #25FFFFFF (dưới/phải).
- */
-private class LiquidGlassContainer(
-    context: Context,
-    private val radiusDp: Float
-) : FrameLayout(context) {
-
-    private val radiusPx = dpF(radiusDp)
-    private val strokeWidthPx = dpF(1f)
-    private val rectF = RectF()
-    private val clipPath = Path()
-
-    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
-    private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = strokeWidthPx
-    }
-
-    init {
-        setWillNotDraw(false)
-        clipToOutline = true
-        outlineProvider = object : ViewOutlineProvider() {
-            override fun getOutline(view: View, outline: Outline) {
-                val r = min(radiusPx, min(view.width, view.height) * 0.5f)
-                outline.setRoundRect(0, 0, view.width, view.height, r)
-            }
-        }
-    }
-
-    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        super.onSizeChanged(w, h, oldw, oldh)
-        if (w <= 0 || h <= 0) return
-
-        val effectiveRadius = min(radiusPx, min(w, h) * 0.5f)
-        rectF.set(0f, 0f, w.toFloat(), h.toFloat())
-        clipPath.reset()
-        clipPath.addRoundRect(rectF, effectiveRadius, effectiveRadius, Path.Direction.CW)
-
-        fillPaint.shader = LinearGradient(
-            0f, 0f, 0f, h.toFloat(),
-            intArrayOf(
-                Color.parseColor("#BA1E293B"),
-                Color.parseColor("#AD0F172A"),
-                Color.parseColor("#C20B1120")
-            ),
-            floatArrayOf(0f, 0.5f, 1f),
-            Shader.TileMode.CLAMP
-        )
-
-        sheenPaint.shader = LinearGradient(
-            0f, 0f, 0f, h * 0.58f,
-            intArrayOf(
-                Color.parseColor("#40E0F2FE"),
-                Color.parseColor("#14FFFFFF"),
-                Color.TRANSPARENT
-            ),
-            floatArrayOf(0f, 0.45f, 1f),
-            Shader.TileMode.CLAMP
-        )
-
-        rimPaint.shader = LinearGradient(
-            0f, 0f, w.toFloat(), h.toFloat(),
-            Color.parseColor("#80FFFFFF"),
-            Color.parseColor("#25FFFFFF"),
-            Shader.TileMode.CLAMP
-        )
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        if (width > 0 && height > 0) {
-            val effectiveRadius = min(radiusPx, min(width, height) * 0.5f)
-            canvas.drawRoundRect(rectF, effectiveRadius, effectiveRadius, fillPaint)
-            canvas.save()
-            canvas.clipPath(clipPath)
-            canvas.drawRect(0f, 0f, width.toFloat(), height * 0.58f, sheenPaint)
-            canvas.restore()
-        }
-        super.onDraw(canvas)
-    }
-
-    override fun dispatchDraw(canvas: Canvas) {
-        super.dispatchDraw(canvas)
-        if (width > 0 && height > 0) {
-            val half = strokeWidthPx * 0.5f
-            val r = min(radiusPx, min(width, height) * 0.5f)
-            canvas.drawRoundRect(
-                half,
-                half,
-                width - half,
-                height - half,
-                r,
-                r,
-                rimPaint
-            )
-        }
-    }
-
-    private fun dpF(value: Float): Float =
-        TypedValue.applyDimension(
-            TypedValue.COMPLEX_UNIT_DIP,
-            value,
-            resources.displayMetrics
-        )
 }
 
 /**

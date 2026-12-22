@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">QuickScreenTrans</string>
-    <string name="tile_label">Dịch nhanh</string>
+    <string name="tile_label">Dịch màn hình</string>
     <string name="chat_tile_label">Dịch bàn phím</string>
+    <string name="circle_tile_label">Khoanh AI</string>
     <string name="accessibility_service_label">QuickScreenTrans - Chụp dịch nhanh</string>
     <string name="accessibility_service_description">Cho phép chụp ảnh màn hình hiện tại khi bạn bấm phím tắt Dịch nhanh trên thanh điều khiển để dịch chữ bằng ML Kit hoặc Gemini AI. Không theo dõi thao tác cá nhân.</string>
 </resources>

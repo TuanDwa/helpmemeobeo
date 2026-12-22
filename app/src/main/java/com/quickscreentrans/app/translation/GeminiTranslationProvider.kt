@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.Rect
 import android.util.Base64
 import android.util.Log
+import com.quickscreentrans.app.data.CircleChatTurn
 import com.quickscreentrans.app.data.DEFAULT_GEMINI_MODEL
 import com.quickscreentrans.app.data.SupportedLanguages
 import kotlinx.coroutines.Dispatchers
@@ -56,6 +57,104 @@ class GeminiTranslationProvider {
             scaled.recycle()
         }
         return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+    }
+
+    fun encodeCroppedBitmapToBase64Jpeg(bitmap: Bitmap): String {
+        if (bitmap.isRecycled) return ""
+        val scaled = scaleBitmapIfNeeded(bitmap, maxDim = 1024)
+        val out = ByteArrayOutputStream()
+        scaled.compress(Bitmap.CompressFormat.JPEG, 80, out)
+        if (scaled !== bitmap) {
+            scaled.recycle()
+        }
+        return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+    }
+
+    /**
+     * Hỏi đáp đa lượt bền vững (Persistent Multi-turn Chat) với Gemini Vision cho tính năng Khoanh AI.
+     * Tái sử dụng executeWithRetry (retry tối đa 2 lần cách 1.5s khi gặp 503/429).
+     */
+    suspend fun askAboutCroppedRegion(
+        apiKey: String,
+        croppedJpegBase64: String?,
+        question: String,
+        history: List<CircleChatTurn>,
+        model: String = DEFAULT_GEMINI_MODEL
+    ): Result<String> = withContext(Dispatchers.IO) {
+        val trimmedKey = apiKey.trim()
+        if (trimmedKey.isEmpty()) {
+            return@withContext Result.failure(
+                IllegalStateException("Chưa nhập Gemini API Key. Hãy mở app QuickScreenTrans để nhập và lưu key.")
+            )
+        }
+
+        val cleanQuestion = question.trim()
+        if (cleanQuestion.isEmpty()) {
+            return@withContext Result.failure(IllegalArgumentException("Hãy nhập câu hỏi hoặc chọn gợi ý."))
+        }
+
+        val systemInstruction = JSONObject().put(
+            "parts",
+            JSONArray().put(
+                JSONObject().put(
+                    "text",
+                    "Bạn là trợ lý Khoanh AI thông minh trên điện thoại Xiaomi HyperOS. Hãy trả lời bằng tiếng Việt súc tích, rõ ràng, đúng trọng tâm và nối tiếp liền mạch ngữ cảnh của cuộc trò chuyện trước đó. Nếu ảnh có chữ Trung/Anh hoặc sản phẩm (Taobao, Dewu, 1688, tài liệu học tập...), hãy giải thích chính xác, dễ hiểu."
+                )
+            )
+        )
+
+        val contents = JSONArray()
+        for (turn in history.takeLast(20)) {
+            val role = if (turn.role == "model") "model" else "user"
+            val textVal = if (turn.hasImage && role == "user") {
+                "[Ảnh đã gửi trước đó] ${turn.text}"
+            } else {
+                turn.text
+            }
+            contents.put(
+                JSONObject()
+                    .put("role", role)
+                    .put("parts", JSONArray().put(JSONObject().put("text", textVal)))
+            )
+        }
+
+        val currentParts = JSONArray()
+        if (!croppedJpegBase64.isNullOrBlank()) {
+            currentParts.put(
+                JSONObject().put(
+                    "inline_data",
+                    JSONObject()
+                        .put("mime_type", "image/jpeg")
+                        .put("data", croppedJpegBase64)
+                )
+            )
+        }
+        currentParts.put(JSONObject().put("text", cleanQuestion))
+        contents.put(
+            JSONObject()
+                .put("role", "user")
+                .put("parts", currentParts)
+        )
+
+        runCatching {
+            val payload = JSONObject()
+                .put("systemInstruction", systemInstruction)
+                .put("contents", contents)
+                .put(
+                    "generationConfig",
+                    JSONObject()
+                        .put("temperature", 0.35)
+                        .put("maxOutputTokens", 1400)
+                )
+
+            val request = Request.Builder()
+                .url(buildEndpointUrl(model, trimmedKey))
+                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+
+            val body = executeWithRetry(request)
+            parseGeminiText(body).trim()
+        }
     }
 
     suspend fun translateBlocksDeep(

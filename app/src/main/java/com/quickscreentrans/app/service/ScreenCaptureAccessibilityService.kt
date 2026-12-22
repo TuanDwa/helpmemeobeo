@@ -110,7 +110,7 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
 
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
-                if (isReplacingText) return
+                if (isReplacingText || app.isCircleModeActive) return
                 if (shouldIgnorePackageSwitch(pkg)) return
                 val changedApp = currentForegroundPackage != null && currentForegroundPackage != pkg
                 currentForegroundPackage = pkg
@@ -178,7 +178,7 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
             }
 
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
-                if (isReplacingText) return
+                if (isReplacingText || app.isCircleModeActive) return
                 if (app.overlayController.isShowing() && isLauncherPackage(pkg) && !isPausedOnHome) {
                     cancelPendingInternal()
                     activeTargetPackage = null
@@ -198,7 +198,8 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
             }
 
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
-                if (!app.isAutoScrollEnabled ||
+                if (app.isCircleModeActive ||
+                    !app.isAutoScrollEnabled ||
                     !app.overlayController.isShowing() ||
                     app.isTranslationPaused ||
                     isPausedOnHome ||
@@ -486,7 +487,9 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         cancelPendingInternal()
         chatHideDebounceJob?.cancel()
-        (application as? QuickScreenTransApp)?.chatOverlayController?.destroy()
+        val app = application as? QuickScreenTransApp
+        app?.chatOverlayController?.destroy()
+        app?.circleToAskOverlayController?.close()
         KeepAliveForegroundService.stop(this)
         if (activeRef?.get() === this) {
             activeRef = null
@@ -559,10 +562,86 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     }
 
     fun captureAndTranslate() {
-        (application as? QuickScreenTransApp)?.setTranslationPaused(false)
+        val app = application as? QuickScreenTransApp
+        app?.setTranslationPaused(false)
+        app?.setScreenTranslateActive(true)
         cancelPendingInternal()
         serviceScope.launch {
             captureAndTranslateInternal(isAutoScroll = false, forceMode = TranslationMode.FAST_MLKIT)
+        }
+    }
+
+    private fun startCircleToAsk() {
+        val app = application as? QuickScreenTransApp ?: return
+        cancelPendingInternal()
+        app.setCircleModeActive(true)
+        app.overlayController.clearBoxesOnly()
+        app.overlayController.setPillVisible(false)
+        app.chatOverlayController.hide()
+
+        serviceScope.launch {
+            val settings = app.settingsRepository.getCurrentSettings()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching { performGlobalAction(GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE) }
+            }
+            // Chờ Control Center HyperOS thu gọn hẳn để không chụp dính thanh thông báo
+            delay(settings.captureDelayMs.coerceIn(500L, 1200L))
+
+            try {
+                takeScreenshot(
+                    Display.DEFAULT_DISPLAY,
+                    mainExecutor,
+                    object : TakeScreenshotCallback {
+                        override fun onSuccess(screenshot: ScreenshotResult) {
+                            val hb = screenshot.hardwareBuffer
+                            val softwareBitmap = try {
+                                val wrapped = Bitmap.wrapHardwareBuffer(hb, screenshot.colorSpace)
+                                val copied = wrapped?.copy(Bitmap.Config.ARGB_8888, false)
+                                wrapped?.recycle()
+                                copied
+                            } catch (err: Throwable) {
+                                Log.e(TAG, "Lỗi giải mã ảnh chụp Khoanh AI", err)
+                                null
+                            } finally {
+                                runCatching { hb.close() }
+                            }
+
+                            if (softwareBitmap == null) {
+                                app.setCircleModeActive(false)
+                                if (app.isScreenTranslateActive && app.overlayController.isShowing()) {
+                                    app.overlayController.setPillVisible(true)
+                                }
+                                Toast.makeText(
+                                    this@ScreenCaptureAccessibilityService,
+                                    "Không thể giải mã ảnh chụp cho Khoanh AI.",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                                return
+                            }
+
+                            app.circleToAskOverlayController.startSelection(softwareBitmap)
+                        }
+
+                        override fun onFailure(errorCode: Int) {
+                            app.setCircleModeActive(false)
+                            if (app.isScreenTranslateActive && app.overlayController.isShowing()) {
+                                app.overlayController.setPillVisible(true)
+                            }
+                            Toast.makeText(
+                                this@ScreenCaptureAccessibilityService,
+                                "Không thể chụp màn hình cho Khoanh AI (mã $errorCode).",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                )
+            } catch (err: Throwable) {
+                Log.e(TAG, "Lỗi gọi takeScreenshot Khoanh AI", err)
+                app.setCircleModeActive(false)
+                if (app.isScreenTranslateActive && app.overlayController.isShowing()) {
+                    app.overlayController.setPillVisible(true)
+                }
+            }
         }
     }
 
@@ -865,6 +944,9 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
 
                         serviceScope.launch {
                             try {
+                                // Cắt nhanh dải hậu cảnh phía sau thanh kính Liquid Glass trước khi recycle bitmap gốc
+                                app.overlayController.updatePillBackdrop(softwareBitmap)
+
                                 val imeTopBitmapPx = if (imeTopScreenPx != null && screenH > 0) {
                                     (imeTopScreenPx.toFloat() * softwareBitmap.height / screenH.toFloat()).toInt()
                                 } else {
@@ -965,6 +1047,12 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
         fun requestCaptureAndTranslate(): Boolean {
             val service = activeRef?.get() ?: return false
             service.captureAndTranslate()
+            return true
+        }
+
+        fun requestCircleToAsk(): Boolean {
+            val service = activeRef?.get() ?: return false
+            service.startCircleToAsk()
             return true
         }
 

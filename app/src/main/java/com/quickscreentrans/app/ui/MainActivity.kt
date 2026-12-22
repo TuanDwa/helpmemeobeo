@@ -613,12 +613,15 @@ private fun MainScreen(app: QuickScreenTransApp) {
                 }
             }
 
-            // 5. Hướng dẫn thêm 2 nút lên Control Center
-            SectionCard(title = "5. Cách đưa 2 nút lên Control Center HyperOS") {
+            // 5. Hướng dẫn thêm 3 nút độc lập lên Control Center
+            SectionCard(title = "5. Cách đưa 3 nút độc lập lên Control Center HyperOS") {
                 Text(
                     text = "1. Vuốt góc phải màn hình xuống để mở Control Center HyperOS.\n" +
                         "2. Bấm biểu tượng Chỉnh sửa (cây bút / Edit).\n" +
-                        "3. Kéo 2 phím tắt \"Dịch nhanh\" (dịch màn hình) và \"Dịch bàn phím\" (công tắc Bật/Tắt dịch chat) lên khu vực nút chính.\n" +
+                        "3. Kéo 3 phím tắt độc lập lên khu vực nút chính:\n" +
+                        "   • \"Dịch màn hình\" (mở thanh nổi dịch nhanh ZH/EN → VI)\n" +
+                        "   • \"Dịch bàn phím\" (công tắc Bật/Tắt dịch chat tại chỗ)\n" +
+                        "   • \"Khoanh AI\" (khoanh vùng màn hình hỏi Gemini đa lượt)\n" +
                         "4. Mẹo giữ nền trên HyperOS nội địa: mở Đa nhiệm → giữ thẻ QuickScreenTrans → bấm ổ Khóa.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant

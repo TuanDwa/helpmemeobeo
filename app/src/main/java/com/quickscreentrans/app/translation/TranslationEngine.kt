@@ -6,6 +6,7 @@ import android.os.SystemClock
 import android.util.Log
 import com.quickscreentrans.app.data.AppSettings
 import com.quickscreentrans.app.data.ChatLangPair
+import com.quickscreentrans.app.data.CircleChatTurn
 import com.quickscreentrans.app.data.TranslationMode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -122,6 +123,22 @@ class TranslationEngine(
 
     suspend fun downloadOfflineModels(onProgress: (String) -> Unit): Result<OfflineModelStatus> =
         mlKitProvider.ensureCoreModelsDownloaded(onProgress)
+
+    fun encodeCroppedBitmapToBase64Jpeg(bitmap: Bitmap): String =
+        geminiProvider.encodeCroppedBitmapToBase64Jpeg(bitmap)
+
+    suspend fun askCircleQuestion(
+        croppedJpegBase64: String?,
+        question: String,
+        history: List<CircleChatTurn>,
+        settings: AppSettings
+    ): Result<String> = geminiProvider.askAboutCroppedRegion(
+        apiKey = settings.geminiApiKey,
+        croppedJpegBase64 = croppedJpegBase64,
+        question = question,
+        history = history,
+        model = settings.geminiModel
+    )
 
     /**
      * Dịch tin nhắn đang gõ trong ô nhập liệu (In-Place Chat Translator) theo cặp ngôn ngữ 2 chiều.
