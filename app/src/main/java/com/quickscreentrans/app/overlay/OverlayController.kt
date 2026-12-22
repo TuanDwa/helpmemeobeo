@@ -98,6 +98,36 @@ class OverlayController(
 
     fun getCurrentMode(): TranslationMode = currentMode
 
+    fun hasBoxes(): Boolean = boxViews.isNotEmpty()
+
+    fun setStatusText(message: String) {
+        mainHandler.post {
+            loadingSpinner?.visibility = View.GONE
+            errorBanner?.visibility = View.GONE
+            statusBadge?.text = message
+        }
+    }
+
+    fun showIdlePill(mode: TranslationMode, statusMessage: String) {
+        mainHandler.post {
+            if (!Settings.canDrawOverlays(appContext)) return@post
+            currentMode = mode
+            ensurePillAttached()
+            pillRoot?.visibility = View.VISIBLE
+            removeBoxViewsInternal()
+            updateIslandVisibility()
+            updateModeToggleVisuals(mode)
+            updateLangPairVisuals()
+            updateAutoScrollVisuals(autoScrollEnabled)
+            loadingSpinner?.visibility = View.GONE
+            errorBanner?.visibility = View.GONE
+            statusBadge?.text = statusMessage
+            copyBtn?.isEnabled = false
+            copyBtn?.alpha = 0.45f
+            bringPillToFrontInternal()
+        }
+    }
+
     fun showLoading(mode: TranslationMode, statusMessage: String = "Đang dịch...") {
         mainHandler.post {
             if (!Settings.canDrawOverlays(appContext)) {

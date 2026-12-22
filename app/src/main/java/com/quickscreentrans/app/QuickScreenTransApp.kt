@@ -21,6 +21,14 @@ class QuickScreenTransApp : Application() {
     var isAutoScrollEnabled: Boolean = false
         private set
 
+    @Volatile
+    var isTranslationPaused: Boolean = false
+        private set
+
+    fun setTranslationPaused(paused: Boolean) {
+        isTranslationPaused = paused
+    }
+
     lateinit var settingsRepository: SettingsRepository
         private set
 
@@ -47,22 +55,32 @@ class QuickScreenTransApp : Application() {
             appContext = this,
             initialSourceLang = settingsRepository.getScreenSourceLangSync(),
             onSwitchMode = { newMode ->
-                retranslateOnOverlay(newMode)
+                isTranslationPaused = false
+                if (overlayController.hasBoxes()) {
+                    retranslateOnOverlay(newMode)
+                } else {
+                    ScreenCaptureAccessibilityService.requestQuickRecapture(newMode)
+                }
             },
             onToggleLangPair = { newSourceLang ->
+                isTranslationPaused = false
                 switchScreenLangPair(newSourceLang)
             },
             onToggleAutoScroll = { enabled ->
                 isAutoScrollEnabled = enabled
-                if (!enabled) {
+                if (enabled) {
+                    isTranslationPaused = false
+                } else {
                     ScreenCaptureAccessibilityService.cancelPendingAutoScroll()
                 }
             },
             onStopPause = {
+                isTranslationPaused = true
                 isAutoScrollEnabled = false
                 ScreenCaptureAccessibilityService.cancelPendingAutoScroll()
             },
             onDismissed = {
+                isTranslationPaused = false
                 isAutoScrollEnabled = false
                 ScreenCaptureAccessibilityService.cancelPendingAutoScroll()
             },

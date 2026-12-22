@@ -5,6 +5,8 @@ import android.accessibilityservice.GestureDescription
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Rect
@@ -42,6 +44,7 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var scrollDebounceJob: Job? = null
+    private var appSwitchDebounceJob: Job? = null
     private var chatHideDebounceJob: Job? = null
     private var lastScreenshotElapsedMs: Long = 0L
     private var lastContentCheckElapsedMs: Long = 0L
@@ -54,10 +57,15 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     private var isReplacingText: Boolean = false
 
     @Volatile
+    private var isPausedOnHome: Boolean = false
+
+    @Volatile
     private var activeTargetPackage: String? = null
 
     @Volatile
     private var currentForegroundPackage: String? = null
+
+    private val launcherPackages = mutableSetOf<String>()
 
     @Volatile
     private var lastEditableText: String = ""
@@ -68,6 +76,7 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     override fun onServiceConnected() {
         super.onServiceConnected()
         activeRef = WeakReference(this)
+        refreshLauncherPackages()
         KeepAliveForegroundService.start(this)
         val app = application as? QuickScreenTransApp
         if (app != null) {
@@ -112,12 +121,48 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
                     scheduleChatPillHide(app)
                 }
 
-                val tracked = activeTargetPackage
-                if (app.overlayController.isShowing() && tracked != null && pkg != tracked) {
-                    // Thoát app về màn hình chính hoặc đổi sang app khác -> xóa sạch overlay cũ ngay!
-                    cancelPendingInternal()
-                    activeTargetPackage = null
-                    app.overlayController.dismiss()
+                if (app.overlayController.isShowing()) {
+                    if (isLauncherPackage(pkg)) {
+                        // Về màn hình chính (Home/Launcher) -> xóa sạch chữ dịch cũ, tạm dừng quét, GIỮ thanh công cụ nổi
+                        cancelPendingInternal()
+                        activeTargetPackage = null
+                        isPausedOnHome = true
+                        app.overlayController.clearBoxesOnly()
+                        app.overlayController.setStatusText("Đang ở màn hình chính")
+                    } else if (pkg != activeTargetPackage) {
+                        // Chuyển sang app khác -> GIỮ thanh nổi, xóa hộp chữ cũ, tự dịch lại nếu chưa bấm Dừng
+                        cancelPendingInternal()
+                        activeTargetPackage = pkg
+                        isPausedOnHome = false
+                        app.overlayController.clearBoxesOnly()
+                        if (!app.isTranslationPaused) {
+                            app.overlayController.setStatusText("Đang chuyển app...")
+                            val targetPkg = pkg
+                            appSwitchDebounceJob = serviceScope.launch {
+                                delay(APP_SWITCH_DEBOUNCE_MS)
+                                if (!app.overlayController.isShowing() ||
+                                    app.isTranslationPaused ||
+                                    isPausedOnHome ||
+                                    currentForegroundPackage != targetPkg
+                                ) return@launch
+
+                                val elapsedSinceLast = SystemClock.elapsedRealtime() - lastScreenshotElapsedMs
+                                if (elapsedSinceLast < MIN_SCREENSHOT_INTERVAL_MS) {
+                                    delay(MIN_SCREENSHOT_INTERVAL_MS - elapsedSinceLast)
+                                }
+                                if (!app.overlayController.isShowing() ||
+                                    app.isTranslationPaused ||
+                                    isPausedOnHome ||
+                                    currentForegroundPackage != targetPkg
+                                ) return@launch
+
+                                captureAndTranslateInternal(
+                                    isAutoScroll = true,
+                                    forceMode = app.overlayController.getCurrentMode()
+                                )
+                            }
+                        }
+                    }
                 }
             }
 
@@ -134,6 +179,13 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
 
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
                 if (isReplacingText) return
+                if (app.overlayController.isShowing() && isLauncherPackage(pkg) && !isPausedOnHome) {
+                    cancelPendingInternal()
+                    activeTargetPackage = null
+                    isPausedOnHome = true
+                    app.overlayController.clearBoxesOnly()
+                    app.overlayController.setStatusText("Đang ở màn hình chính")
+                }
                 if (!app.settingsRepository.isChatTranslateEnabledSync()) {
                     app.chatOverlayController.hide()
                     return
@@ -146,14 +198,16 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
             }
 
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
-                if (!app.isAutoScrollEnabled || !app.overlayController.isShowing()) return
+                if (!app.isAutoScrollEnabled ||
+                    !app.overlayController.isShowing() ||
+                    app.isTranslationPaused ||
+                    isPausedOnHome ||
+                    isLauncherPackage(pkg)
+                ) return
 
                 val tracked = activeTargetPackage
                 if (tracked != null && pkg != tracked && !shouldIgnorePackageSwitch(pkg)) {
-                    cancelPendingInternal()
-                    activeTargetPackage = null
-                    app.overlayController.dismiss()
-                    return
+                    activeTargetPackage = pkg
                 }
 
                 captureGeneration++
@@ -162,13 +216,21 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
                 scrollDebounceJob?.cancel()
                 scrollDebounceJob = serviceScope.launch {
                     delay(SCROLL_DEBOUNCE_MS)
-                    if (!app.isAutoScrollEnabled || !app.overlayController.isShowing()) return@launch
+                    if (!app.isAutoScrollEnabled ||
+                        !app.overlayController.isShowing() ||
+                        app.isTranslationPaused ||
+                        isPausedOnHome
+                    ) return@launch
 
                     val elapsedSinceLast = SystemClock.elapsedRealtime() - lastScreenshotElapsedMs
                     if (elapsedSinceLast < MIN_SCREENSHOT_INTERVAL_MS) {
                         delay(MIN_SCREENSHOT_INTERVAL_MS - elapsedSinceLast)
                     }
-                    if (!app.isAutoScrollEnabled || !app.overlayController.isShowing()) return@launch
+                    if (!app.isAutoScrollEnabled ||
+                        !app.overlayController.isShowing() ||
+                        app.isTranslationPaused ||
+                        isPausedOnHome
+                    ) return@launch
 
                     captureAndTranslateInternal(
                         isAutoScroll = true,
@@ -497,10 +559,58 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     }
 
     fun captureAndTranslate() {
+        (application as? QuickScreenTransApp)?.setTranslationPaused(false)
         cancelPendingInternal()
         serviceScope.launch {
             captureAndTranslateInternal(isAutoScroll = false, forceMode = TranslationMode.FAST_MLKIT)
         }
+    }
+
+    private fun quickRecapture(mode: TranslationMode) {
+        val app = application as? QuickScreenTransApp ?: return
+        app.setTranslationPaused(false)
+        cancelPendingInternal()
+        serviceScope.launch {
+            val fgPkg = runCatching {
+                rootInActiveWindow?.packageName?.toString()
+            }.getOrNull() ?: currentForegroundPackage
+            if (fgPkg != null && isLauncherPackage(fgPkg)) {
+                isPausedOnHome = true
+                activeTargetPackage = null
+                app.overlayController.showIdlePill(mode, "Đang ở màn hình chính")
+                return@launch
+            }
+            isPausedOnHome = false
+            captureAndTranslateInternal(isAutoScroll = true, forceMode = mode)
+        }
+    }
+
+    private fun refreshLauncherPackages() {
+        launcherPackages.clear()
+        launcherPackages.add("com.miui.home")
+        launcherPackages.add("com.mi.android.globallauncher")
+        launcherPackages.add("com.android.launcher")
+        launcherPackages.add("com.android.launcher3")
+        runCatching {
+            val homeIntent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+            val resolved = packageManager.queryIntentActivities(
+                homeIntent,
+                PackageManager.MATCH_DEFAULT_ONLY
+            )
+            for (info in resolved) {
+                val p = info.activityInfo?.packageName
+                if (!p.isNullOrBlank()) {
+                    launcherPackages.add(p)
+                }
+            }
+        }
+    }
+
+    private fun isLauncherPackage(pkg: String): Boolean {
+        if (launcherPackages.contains(pkg)) return true
+        return pkg == "com.miui.home" ||
+            pkg == "com.mi.android.globallauncher" ||
+            pkg.contains("launcher", ignoreCase = true)
     }
 
     private fun dismissShadeAndRefreshChat() {
@@ -540,6 +650,8 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     private fun cancelPendingInternal() {
         scrollDebounceJob?.cancel()
         scrollDebounceJob = null
+        appSwitchDebounceJob?.cancel()
+        appSwitchDebounceJob = null
         captureGeneration++
     }
 
@@ -648,14 +760,20 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
 
         val wasChatShowing = app.chatOverlayController.isShowing()
         if (isAutoScroll) {
+            if (isPausedOnHome) {
+                app.overlayController.setPillVisible(true)
+                app.overlayController.setStatusText("Đang ở màn hình chính")
+                return
+            }
             app.overlayController.clearBoxesOnly()
             app.overlayController.setPillVisible(false)
             if (wasChatShowing) app.chatOverlayController.setTemporarilyHidden(true)
             delay(70L)
         } else {
-            // 1. Đóng toàn bộ overlay cũ để không chụp dính chính bản dịch
+            // 1. Xóa sạch hộp chữ cũ & tạm ẩn thanh nổi để không chụp dính (KHÔNG gọi dismiss())
             activeTargetPackage = null
-            app.overlayController.dismiss()
+            app.overlayController.clearBoxesOnly()
+            app.overlayController.setPillVisible(false)
             app.chatOverlayController.hide()
 
             // 2. Gọi thêm GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE song song với CollapseShadeActivity (API 31+)
@@ -666,10 +784,20 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
             // 3. Chờ đủ độ trễ (mặc định 1000ms) để thanh Control Center HyperOS đóng hẳn
             delay(settings.captureDelayMs.coerceIn(400L, 1500L))
 
-            // 4. Lưu package đang mở để tự động xóa overlay khi thoát app / về màn hình chính
+            // 4. Nếu đang ở màn hình chính (Home/Launcher) -> chỉ giữ thanh nổi ở trạng thái chờ, KHÔNG quét icon
             val fgPkg = runCatching {
                 rootInActiveWindow?.packageName?.toString()
             }.getOrNull() ?: currentForegroundPackage
+            if (fgPkg != null && isLauncherPackage(fgPkg)) {
+                activeTargetPackage = null
+                isPausedOnHome = true
+                app.overlayController.showIdlePill(
+                    mode = TranslationMode.FAST_MLKIT,
+                    statusMessage = "Đang ở màn hình chính"
+                )
+                return
+            }
+            isPausedOnHome = false
             if (fgPkg != null && fgPkg != packageName && !shouldIgnorePackageSwitch(fgPkg)) {
                 activeTargetPackage = fgPkg
             }
@@ -820,6 +948,7 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     companion object {
         private const val TAG = "QstAccessibility"
         private const val SCROLL_DEBOUNCE_MS = 500L
+        private const val APP_SWITCH_DEBOUNCE_MS = 650L
         private const val CHAT_HIDE_DEBOUNCE_MS = 320L
         private const val MIN_SCREENSHOT_INTERVAL_MS = 1050L
         private const val MAX_CONTEXT_NODES = 250
@@ -837,6 +966,10 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
             val service = activeRef?.get() ?: return false
             service.captureAndTranslate()
             return true
+        }
+
+        fun requestQuickRecapture(mode: TranslationMode) {
+            activeRef?.get()?.quickRecapture(mode)
         }
 
         fun requestTranslateFocusedInput(pair: ChatLangPair, mode: TranslationMode) {
