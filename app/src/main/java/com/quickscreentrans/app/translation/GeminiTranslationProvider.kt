@@ -424,12 +424,7 @@ class GeminiTranslationProvider {
                 .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
 
-            Log.i(
-                TAG,
-                "askAboutCroppedRegion: model=$model, hasImage=${!croppedJpegBase64.isNullOrBlank()}, b64Len=${croppedJpegBase64?.length ?: 0}, historySize=${history.size}"
-            )
             val body = executeWithRetry(request)
-            Log.i(TAG, "askAboutCroppedRegion HTTP success, responseLen=${body.length}")
             parseGeminiText(body).trim().removeSurrounding("\"")
         }
     }
