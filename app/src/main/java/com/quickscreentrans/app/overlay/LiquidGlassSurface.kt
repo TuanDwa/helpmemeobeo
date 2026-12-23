@@ -111,9 +111,9 @@ class LiquidGlassFrameLayout(
     private fun rebuildShaders(w: Int, h: Int) {
         if (w <= 0 || h <= 0) return
         val hasBackdrop = backdropBitmap != null && backdropImageView.visibility == View.VISIBLE
-        val topFill = if (hasBackdrop) "#8C1E293B" else "#B51E293B"
-        val midFill = if (hasBackdrop) "#760F172A" else "#A80F172A"
-        val botFill = if (hasBackdrop) "#940B1120" else "#BD0B1120"
+        val topFill = if (hasBackdrop) "#B8121216" else "#CC121216"
+        val midFill = if (hasBackdrop) "#C4141419" else "#D4141419"
+        val botFill = if (hasBackdrop) "#CC16161A" else "#DB16161A"
 
         fillPaint.shader = LinearGradient(
             0f, 0f, 0f, h.toFloat(),
@@ -127,20 +127,20 @@ class LiquidGlassFrameLayout(
         )
 
         sheenPaint.shader = LinearGradient(
-            0f, 0f, 0f, h * 0.55f,
+            0f, 0f, 0f, h * 0.50f,
             intArrayOf(
-                Color.parseColor("#48FFFFFF"),
-                Color.parseColor("#16E0F2FE"),
+                Color.parseColor("#1EFFFFFF"),
+                Color.parseColor("#0AFFFFFF"),
                 Color.TRANSPARENT
             ),
-            floatArrayOf(0f, 0.42f, 1f),
+            floatArrayOf(0f, 0.45f, 1f),
             Shader.TileMode.CLAMP
         )
 
         rimPaint.shader = LinearGradient(
             0f, 0f, w.toFloat(), h.toFloat(),
-            Color.parseColor("#A6FFFFFF"),
-            Color.parseColor("#30FFFFFF"),
+            Color.parseColor("#38FFFFFF"),
+            Color.parseColor("#1CFFFFFF"),
             Shader.TileMode.CLAMP
         )
     }

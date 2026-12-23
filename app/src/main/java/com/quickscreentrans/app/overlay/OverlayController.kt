@@ -71,6 +71,8 @@ class OverlayController(
     private var pillLayoutParams: WindowManager.LayoutParams? = null
     private val boxViews = mutableListOf<View>()
 
+    private enum class PillDockState { TOP_CENTER, DOCK_RIGHT, DOCK_LEFT }
+
     private var expandedPillContainer: LiquidGlassFrameLayout? = null
     private var compactIslandContainer: LiquidGlassFrameLayout? = null
     private var compactModeLabel: TextView? = null
@@ -86,7 +88,8 @@ class OverlayController(
     private var loadingSpinner: ProgressBar? = null
     private var errorBanner: TextView? = null
 
-    private var isIslandCollapsed: Boolean = false
+    private var dockState: PillDockState = PillDockState.TOP_CENTER
+    private var dockedY: Int = -1
     private var currentMode: TranslationMode = TranslationMode.FAST_MLKIT
     private var currentSourceLang: String = if (initialSourceLang == "en") "en" else "zh"
     private var autoScrollEnabled: Boolean = false
@@ -290,7 +293,8 @@ class OverlayController(
             compactIslandContainer = null
             compactModeLabel = null
             compactScrollDot = null
-            isIslandCollapsed = false
+            dockState = PillDockState.TOP_CENTER
+            dockedY = -1
             btnFast = null
             btnDeep = null
             btnAutoScroll = null
@@ -321,6 +325,10 @@ class OverlayController(
      */
     fun getTopExclusionPx(): Int {
         val statusBar = getStatusBarHeightPx()
+        // Khi thanh nổi đã nép sang mép trái/phải, giải phóng hoàn toàn vùng chữ ở cạnh trên cho OCR
+        if (dockState != PillDockState.TOP_CENTER) {
+            return statusBar + dp(4)
+        }
         val measuredPill = pillRoot?.height ?: 0
         return max(statusBar + dp(88), statusBar + measuredPill + dp(10))
     }
@@ -358,12 +366,13 @@ class OverlayController(
         }
 
         val collapseBtn = createRowButton(
-            label = "«",
-            bgHex = "#2EFFFFFF",
-            textHex = "#F8FAFC"
+            label = "⇆",
+            bgHex = "#24FFFFFF",
+            textHex = "#F4F4F5"
         ) {
-            isIslandCollapsed = true
+            dockState = PillDockState.DOCK_RIGHT
             updateIslandVisibility()
+            applyDockPositionInternal()
         }
 
         btnFast = createRowButton(
@@ -408,8 +417,8 @@ class OverlayController(
 
         btnStop = createRowButton(
             label = "Dừng",
-            bgHex = "#3DFB7185",
-            textHex = "#FECDD3"
+            bgHex = "#2AFB7185",
+            textHex = "#FDA4AF"
         ) {
             autoScrollEnabled = false
             updateAutoScrollVisuals(false)
@@ -423,8 +432,8 @@ class OverlayController(
 
         copyBtn = createRowButton(
             label = "Copy",
-            bgHex = "#CC22D3EE",
-            textHex = "#04101E"
+            bgHex = "#2EFFFFFF",
+            textHex = "#FFFFFF"
         ) {
             if (lastTranslatedText.isNotBlank()) {
                 copyToClipboard("QuickScreenTrans", lastTranslatedText, "Đã copy toàn bộ bản dịch")
@@ -433,8 +442,8 @@ class OverlayController(
 
         val closeBtn = createRowButton(
             label = "✕",
-            bgHex = "#52475569",
-            textHex = "#F8FAFC"
+            bgHex = "#2AFFFFFF",
+            textHex = "#F4F4F5"
         ) { dismiss() }
 
         row1.addView(collapseBtn, weightedButtonParams(0.70f, 3))
@@ -545,7 +554,7 @@ class OverlayController(
         )
         expandedPillContainer = expandedGlass
 
-        // === 2. Trạng thái THU GỌN (Compact Dynamic Island) ===
+        // === 2. Trạng thái NÉP HÔNG (Side-Docked Pill: kéo dọc tự do, bấm ⇆ đổi Trái/Phải) ===
         val compactGlass = LiquidGlassFrameLayout(appContext, radiusDp = 999f).apply {
             visibility = View.GONE
             elevation = dpF(16f)
@@ -555,69 +564,117 @@ class OverlayController(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = dp(40)
-            setPadding(dp(12), dp(3), dp(6), dp(3))
+            setPadding(dp(10), dp(3), dp(5), dp(3))
         }
 
         val expandArea = LinearLayout(appContext).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2), dp(4), dp(10), dp(4))
-            setOnClickListener {
-                isIslandCollapsed = false
-                updateIslandVisibility()
+            setPadding(dp(2), dp(5), dp(8), dp(5))
+        }
+
+        // Hỗ trợ nhấn giữ kéo trượt dọc theo 2 bên hông + chạm thường để mở rộng lại
+        var dragStartRawY = 0f
+        var dragStartParamY = 0
+        var dragged = false
+        expandArea.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    val screenH = windowManager.currentWindowMetrics.bounds.height()
+                    if (dockedY < 0) dockedY = (screenH * 0.28f).toInt()
+                    dragStartRawY = event.rawY
+                    dragStartParamY = pillLayoutParams?.y ?: dockedY
+                    dragged = false
+                    v.animate().scaleX(0.95f).scaleY(0.95f).setDuration(90L).start()
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = event.rawY - dragStartRawY
+                    if (kotlin.math.abs(dy) > touchSlop) {
+                        dragged = true
+                        val screenH = windowManager.currentWindowMetrics.bounds.height()
+                        val minY = getStatusBarHeightPx() + dp(12)
+                        val maxY = max(minY, screenH - dp(110))
+                        dockedY = (dragStartParamY + dy.toInt()).coerceIn(minY, maxY)
+                        applyDockPositionInternal()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(180L)
+                        .setInterpolator(OvershootInterpolator(1.5f)).start()
+                    if (!dragged) {
+                        dockState = PillDockState.TOP_CENTER
+                        updateIslandVisibility()
+                        applyDockPositionInternal()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(150L).start()
+                    true
+                }
+                else -> false
             }
         }
-        attachSpringPress(expandArea)
 
         compactScrollDot = View(appContext).apply {
             background = roundedBg("#38BDF8", 999f)
         }
         compactModeLabel = TextView(appContext).apply {
-            text = "Nhanh"
+            text = "Mở"
             isSingleLine = true
             maxLines = 1
-            setTextColor(Color.parseColor("#F8FAFC"))
+            setTextColor(Color.parseColor("#FFFFFF"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setTypeface(typeface, Typeface.BOLD)
-        }
-        val expandHint = TextView(appContext).apply {
-            text = "Mở »"
-            isSingleLine = true
-            maxLines = 1
-            setTextColor(Color.parseColor("#CBD5E1"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         }
 
         expandArea.addView(
             compactScrollDot,
-            LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(7) }
+            LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(6) }
         )
         expandArea.addView(
             compactModeLabel,
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(8) }
-        )
-        expandArea.addView(
-            expandHint,
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
             )
         )
+
+        val flipSideBtn = TextView(appContext).apply {
+            text = "⇆"
+            isSingleLine = true
+            maxLines = 1
+            gravity = Gravity.CENTER
+            minWidth = dp(34)
+            minimumWidth = dp(34)
+            setTextColor(Color.parseColor("#F4F4F5"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTypeface(typeface, Typeface.BOLD)
+            background = roundedBg("#2EFFFFFF", 999f)
+            attachSpringPress(this)
+            setOnClickListener {
+                dockState = if (dockState == PillDockState.DOCK_RIGHT) {
+                    PillDockState.DOCK_LEFT
+                } else {
+                    PillDockState.DOCK_RIGHT
+                }
+                applyDockPositionInternal()
+            }
+        }
 
         val compactCloseBtn = TextView(appContext).apply {
             text = "✕"
             isSingleLine = true
             maxLines = 1
             gravity = Gravity.CENTER
-            minWidth = dp(36)
-            minimumWidth = dp(36)
-            setTextColor(Color.parseColor("#F8FAFC"))
+            minWidth = dp(34)
+            minimumWidth = dp(34)
+            setTextColor(Color.parseColor("#F4F4F5"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTypeface(typeface, Typeface.BOLD)
-            background = roundedBg("#52475569", 999f)
+            background = roundedBg("#2AFFFFFF", 999f)
             attachSpringPress(this)
             setOnClickListener { dismiss() }
         }
@@ -628,6 +685,13 @@ class OverlayController(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
+        )
+        compactRow.addView(
+            flipSideBtn,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(32)
+            ).apply { marginEnd = dp(4) }
         )
         compactRow.addView(
             compactCloseBtn,
@@ -705,8 +769,42 @@ class OverlayController(
     }
 
     private fun updateIslandVisibility() {
-        expandedPillContainer?.visibility = if (isIslandCollapsed) View.GONE else View.VISIBLE
-        compactIslandContainer?.visibility = if (isIslandCollapsed) View.VISIBLE else View.GONE
+        val collapsed = dockState != PillDockState.TOP_CENTER
+        expandedPillContainer?.visibility = if (collapsed) View.GONE else View.VISIBLE
+        compactIslandContainer?.visibility = if (collapsed) View.VISIBLE else View.GONE
+    }
+
+    private fun applyDockPositionInternal() {
+        val pill = pillRoot ?: return
+        val params = pillLayoutParams ?: return
+        val screenH = windowManager.currentWindowMetrics.bounds.height()
+        if (dockedY < 0) {
+            dockedY = (screenH * 0.28f).toInt()
+        }
+        when (dockState) {
+            PillDockState.TOP_CENTER -> {
+                params.gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                params.x = 0
+                params.y = getStatusBarHeightPx() + dp(6)
+            }
+            PillDockState.DOCK_RIGHT -> {
+                params.gravity = Gravity.TOP or Gravity.END
+                params.x = dp(4)
+                params.y = dockedY
+            }
+            PillDockState.DOCK_LEFT -> {
+                params.gravity = Gravity.TOP or Gravity.START
+                params.x = dp(4)
+                params.y = dockedY
+            }
+        }
+        runCatching {
+            if (pill.isAttachedToWindow || pill.parent != null) {
+                windowManager.updateViewLayout(pill, params)
+            }
+        }.onFailure { err ->
+            Log.e(TAG, "Lỗi applyDockPositionInternal", err)
+        }
     }
 
     private fun bringPillToFrontInternal() {
@@ -1021,12 +1119,14 @@ class OverlayController(
     private fun updateModeToggleVisuals(activeMode: TranslationMode) {
         val fastSelected = activeMode == TranslationMode.FAST_MLKIT
         btnFast?.apply {
-            setTextColor(if (fastSelected) Color.parseColor("#04101E") else Color.parseColor("#E2E8F0"))
-            background = if (fastSelected) roundedBg("#E638BDF8", 999f) else null
+            setTextColor(if (fastSelected) Color.parseColor("#FFFFFF") else Color.parseColor("#A1A1AA"))
+            background = if (fastSelected) roundedBg("#38FFFFFF", 999f) else null
+            if (fastSelected) animateActivePill(this)
         }
         btnDeep?.apply {
-            setTextColor(if (!fastSelected) Color.parseColor("#04101E") else Color.parseColor("#E2E8F0"))
-            background = if (!fastSelected) roundedBg("#E6FBBF24", 999f) else null
+            setTextColor(if (!fastSelected) Color.parseColor("#FFFFFF") else Color.parseColor("#A1A1AA"))
+            background = if (!fastSelected) roundedBg("#38FFFFFF", 999f) else null
+            if (!fastSelected) animateActivePill(this)
         }
         compactModeLabel?.text = if (fastSelected) "Nhanh" else "AI"
         updateCompactDot()
@@ -1034,10 +1134,23 @@ class OverlayController(
 
     private fun updateAutoScrollVisuals(enabled: Boolean) {
         btnAutoScroll?.apply {
-            setTextColor(if (enabled) Color.parseColor("#04101E") else Color.parseColor("#E2E8F0"))
-            background = if (enabled) roundedBg("#E634D399", 999f) else null
+            setTextColor(if (enabled) Color.parseColor("#FFFFFF") else Color.parseColor("#A1A1AA"))
+            background = if (enabled) roundedBg("#38FFFFFF", 999f) else null
+            if (enabled) animateActivePill(this)
         }
         updateCompactDot()
+    }
+
+    private fun animateActivePill(view: View) {
+        view.scaleX = 0.94f
+        view.scaleY = 0.94f
+        view.alpha = 0.78f
+        view.animate()
+            .scaleX(1f)
+            .scaleY(1f)
+            .alpha(1f)
+            .setDuration(140L)
+            .start()
     }
 
     private fun updateCompactDot() {
