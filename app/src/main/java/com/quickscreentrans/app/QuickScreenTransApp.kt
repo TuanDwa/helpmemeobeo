@@ -71,7 +71,8 @@ class QuickScreenTransApp : Application() {
         CrashLogger.install(this)
         settingsRepository = SettingsRepository(this)
         circleChatHistoryStore = CircleChatHistoryStore(this)
-        // Luôn đặt mặc định khi khởi động app/service là chế độ "Nhanh" (ML Kit offline)
+        // Mặc định bật sẵn chế độ "Cuộn" (đồng bộ SharedPreferences), vẫn giữ chế độ dịch mặc định là "Nhanh"
+        isAutoScrollEnabled = settingsRepository.isAutoScrollEnabledSync()
         settingsRepository.resetDefaultModeToFastSync()
         appScope.launch {
             settingsRepository.updateDefaultMode(TranslationMode.FAST_MLKIT)
@@ -80,6 +81,7 @@ class QuickScreenTransApp : Application() {
         overlayController = OverlayController(
             appContext = this,
             initialSourceLang = settingsRepository.getScreenSourceLangSync(),
+            initialAutoScroll = isAutoScrollEnabled,
             onSwitchMode = { newMode ->
                 isTranslationPaused = false
                 if (overlayController.hasBoxes()) {
@@ -94,6 +96,7 @@ class QuickScreenTransApp : Application() {
             },
             onToggleAutoScroll = { enabled ->
                 isAutoScrollEnabled = enabled
+                settingsRepository.setAutoScrollEnabledSync(enabled)
                 if (enabled) {
                     isTranslationPaused = false
                 } else {
@@ -102,13 +105,11 @@ class QuickScreenTransApp : Application() {
             },
             onStopPause = {
                 isTranslationPaused = true
-                isAutoScrollEnabled = false
                 ScreenCaptureAccessibilityService.cancelPendingAutoScroll()
             },
             onDismissed = {
                 isScreenTranslateActive = false
                 isTranslationPaused = false
-                isAutoScrollEnabled = false
                 ScreenCaptureAccessibilityService.cancelPendingAutoScroll()
             },
             onPassThroughGesture = { startX, startY, endX, endY, durationMs ->

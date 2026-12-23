@@ -115,6 +115,14 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
+    fun isAutoScrollEnabledSync(): Boolean {
+        return togglePrefs.getBoolean(KEY_AUTO_SCROLL_ENABLED, true)
+    }
+
+    fun setAutoScrollEnabledSync(enabled: Boolean) {
+        togglePrefs.edit().putBoolean(KEY_AUTO_SCROLL_ENABLED, enabled).commit()
+    }
+
     fun isChatTranslateEnabledSync(): Boolean {
         return togglePrefs.getBoolean(KEY_IS_CHAT_TRANSLATE_ENABLED, false)
     }
@@ -140,6 +148,7 @@ class SettingsRepository(private val context: Context) {
     companion object {
         private const val CHAT_TOGGLE_PREFS = "qst_chat_toggle"
         private const val KEY_IS_CHAT_TRANSLATE_ENABLED = "isChatTranslateEnabled"
+        private const val KEY_AUTO_SCROLL_ENABLED = "isAutoScrollEnabled"
         private const val KEY_SCREEN_SOURCE_LANG = "screenSourceLang"
         private const val KEY_DEFAULT_MODE = "defaultTranslationMode"
     }

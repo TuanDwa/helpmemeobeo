@@ -64,10 +64,15 @@ class GeminiTranslationProvider {
         val scaled = scaleBitmapIfNeeded(bitmap, maxDim = 1024)
         val out = ByteArrayOutputStream()
         scaled.compress(Bitmap.CompressFormat.JPEG, 80, out)
+        val bytes = out.toByteArray()
+        val w = scaled.width
+        val h = scaled.height
         if (scaled !== bitmap) {
             scaled.recycle()
         }
-        return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+        val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
+        Log.i(TAG, "encodeCroppedBitmapToBase64Jpeg: ${w}x${h}, bytes=${bytes.size}, b64Len=${b64.length}")
+        return b64
     }
 
     /**
@@ -152,7 +157,12 @@ class GeminiTranslationProvider {
                 .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
 
+            Log.i(
+                TAG,
+                "askAboutCroppedRegion: model=$model, hasImage=${!croppedJpegBase64.isNullOrBlank()}, b64Len=${croppedJpegBase64?.length ?: 0}, historySize=${history.size}"
+            )
             val body = executeWithRetry(request)
+            Log.i(TAG, "askAboutCroppedRegion HTTP success, responseLen=${body.length}")
             parseGeminiText(body).trim()
         }
     }
@@ -414,7 +424,12 @@ class GeminiTranslationProvider {
                 .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
 
+            Log.i(
+                TAG,
+                "askAboutCroppedRegion: model=$model, hasImage=${!croppedJpegBase64.isNullOrBlank()}, b64Len=${croppedJpegBase64?.length ?: 0}, historySize=${history.size}"
+            )
             val body = executeWithRetry(request)
+            Log.i(TAG, "askAboutCroppedRegion HTTP success, responseLen=${body.length}")
             parseGeminiText(body).trim().removeSurrounding("\"")
         }
     }

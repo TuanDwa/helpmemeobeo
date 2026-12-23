@@ -234,7 +234,6 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
                 }
 
                 captureGeneration++
-                app.overlayController.clearBoxesOnly()
 
                 scrollDebounceJob?.cancel()
                 scrollDebounceJob = serviceScope.launch {
@@ -882,19 +881,17 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
         val wasChatShowing = app.chatOverlayController.isShowing()
         if (isAutoScroll) {
             if (isPausedOnHome) {
-                app.overlayController.setPillVisible(true)
                 app.overlayController.setStatusText("Đang ở màn hình chính")
                 return
             }
-            app.overlayController.clearBoxesOnly()
-            app.overlayController.setPillVisible(false)
+            // Không ẩn thanh nổi — chỉ tạm ẩn các hộp chữ dịch ~50ms trong khoảnh khắc takeScreenshot
+            app.overlayController.setBoxesInvisibleForScreenshot(true)
             if (wasChatShowing) app.chatOverlayController.setTemporarilyHidden(true)
-            delay(70L)
+            delay(50L)
         } else {
-            // 1. Xóa sạch hộp chữ cũ & tạm ẩn thanh nổi để không chụp dính (KHÔNG gọi dismiss())
+            // 1. Giữ nguyên thanh nổi nếu đang hiện, chỉ tạm ẩn hộp chữ ~50ms để không chụp dính chữ cũ
             activeTargetPackage = null
-            app.overlayController.clearBoxesOnly()
-            app.overlayController.setPillVisible(false)
+            app.overlayController.setBoxesInvisibleForScreenshot(true)
             app.chatOverlayController.hide()
 
             // 2. Gọi thêm GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE song song với CollapseShadeActivity (API 31+)
@@ -937,12 +934,13 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
                 mainExecutor,
                 object : TakeScreenshotCallback {
                     override fun onSuccess(screenshot: ScreenshotResult) {
+                        // Hiện lại ngay bản dịch cũ trong lúc luồng nền đang xử lý -> không chớp tắt
+                        app.overlayController.setBoxesInvisibleForScreenshot(false)
                         if (wasChatShowing && isAutoScroll) {
                             app.chatOverlayController.setTemporarilyHidden(false)
                         }
                         if (myGeneration != captureGeneration) {
                             runCatching { screenshot.hardwareBuffer.close() }
-                            if (isAutoScroll) app.overlayController.setPillVisible(true)
                             return
                         }
 
@@ -1028,11 +1026,11 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
                     }
 
                     override fun onFailure(errorCode: Int) {
+                        app.overlayController.setBoxesInvisibleForScreenshot(false)
                         if (wasChatShowing && isAutoScroll) {
                             app.chatOverlayController.setTemporarilyHidden(false)
                         }
                         if (isAutoScroll) {
-                            app.overlayController.setPillVisible(true)
                             return
                         }
                         val reason = when (errorCode) {
@@ -1054,12 +1052,11 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
             )
         } catch (err: Throwable) {
             Log.e(TAG, "Lỗi gọi takeScreenshot", err)
+            app.overlayController.setBoxesInvisibleForScreenshot(false)
             if (wasChatShowing && isAutoScroll) {
                 app.chatOverlayController.setTemporarilyHidden(false)
             }
-            if (isAutoScroll) {
-                app.overlayController.setPillVisible(true)
-            } else {
+            if (!isAutoScroll) {
                 Toast.makeText(
                     this@ScreenCaptureAccessibilityService,
                     "Không thể chụp màn hình: ${err.localizedMessage ?: "Lỗi hệ thống"}",

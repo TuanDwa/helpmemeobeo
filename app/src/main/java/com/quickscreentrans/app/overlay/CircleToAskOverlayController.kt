@@ -86,7 +86,7 @@ class CircleToAskOverlayController(
 
     private var frozenBitmap: Bitmap? = null
     private var thumbnailBitmap: Bitmap? = null
-    private var pendingCropBase64: String? = null
+    private var currentCroppedImageBase64: String? = null
     private var selectedRectInView: RectF? = null
     private var selectionViewW: Int = 0
     private var selectionViewH: Int = 0
@@ -436,7 +436,8 @@ class CircleToAskOverlayController(
         }
         var thumb: Bitmap? = null
         try {
-            pendingCropBase64 = encodeCropToBase64(src)
+            currentCroppedImageBase64 = encodeCropToBase64(src)
+            Log.i(TAG, "KhoanhAI encoded full-screen base64 length=${currentCroppedImageBase64?.length ?: 0}")
             val thumbMax = 140
             val thumbScale = min(1f, thumbMax.toFloat() / max(src.width, src.height).toFloat())
             val tW = max(1, (src.width * thumbScale).toInt())
@@ -482,7 +483,8 @@ class CircleToAskOverlayController(
         var thumb: Bitmap? = null
         try {
             cropped = Bitmap.createBitmap(src, left, top, cropW, cropH)
-            pendingCropBase64 = encodeCropToBase64(cropped)
+            currentCroppedImageBase64 = encodeCropToBase64(cropped)
+            Log.i(TAG, "KhoanhAI encoded crop base64 length=${currentCroppedImageBase64?.length ?: 0}")
 
             val thumbMax = 140
             val thumbScale = min(1f, thumbMax.toFloat() / max(cropW, cropH).toFloat())
@@ -629,7 +631,7 @@ class CircleToAskOverlayController(
                 val q = edit.text?.toString()?.trim().orEmpty()
                 if (q.isNotEmpty()) {
                     submitQuestion(q)
-                } else if (!pendingCropBase64.isNullOrBlank()) {
+                } else if (!currentCroppedImageBase64.isNullOrBlank()) {
                     submitQuestion("Hãy giải thích nội dung trong vùng ảnh này.")
                 }
             }
@@ -799,8 +801,14 @@ class CircleToAskOverlayController(
         val clean = question.trim()
         if (clean.isEmpty()) return
 
-        val cropToSend = pendingCropBase64
-        pendingCropBase64 = null
+        // Giữ nguyên currentCroppedImageBase64 suốt phiên mở Khoanh AI để mọi nút gợi ý & câu hỏi nối tiếp
+        // đều gửi kèm ảnh inline_data chính xác, chỉ xóa khi người dùng đóng sheet hoặc khoanh ảnh mới.
+        val cropToSend = currentCroppedImageBase64
+        if (cropToSend.isNullOrBlank()) {
+            Log.w(TAG, "KhoanhAI sending question WITHOUT image")
+        } else {
+            Log.i(TAG, "KhoanhAI sending question WITH image base64Len=${cropToSend.length}")
+        }
         isSending = true
         inputField?.setText("")
         setSendingUi(true)
@@ -1051,7 +1059,7 @@ class CircleToAskOverlayController(
         safeRecycle(frozenBitmap)
         frozenBitmap = null
         replaceThumbnail(null)
-        pendingCropBase64 = null
+        currentCroppedImageBase64 = null
         selectedRectInView = null
         isSending = false
         insetsImeHeightPx = 0

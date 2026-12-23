@@ -1,5 +1,6 @@
 package com.quickscreentrans.app.overlay
 
+import android.animation.ValueAnimator
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -35,6 +36,9 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
+import androidx.dynamicanimation.animation.DynamicAnimation
+import androidx.dynamicanimation.animation.SpringAnimation
+import androidx.dynamicanimation.animation.SpringForce
 import com.quickscreentrans.app.data.SupportedLanguages
 import com.quickscreentrans.app.data.TranslationMode
 import com.quickscreentrans.app.translation.TranslatedBlock
@@ -54,6 +58,7 @@ import kotlin.math.min
 class OverlayController(
     private val appContext: Context,
     initialSourceLang: String = "zh",
+    initialAutoScroll: Boolean = true,
     private val onSwitchMode: (TranslationMode) -> Unit,
     private val onToggleLangPair: (String) -> Unit,
     private val onToggleAutoScroll: (Boolean) -> Unit,
@@ -78,6 +83,12 @@ class OverlayController(
     private var dockPauseBtn: TextView? = null
     private var dockExpandBtn: TextView? = null
 
+    private var modeSegmentContainer: FrameLayout? = null
+    private var modeSlidingIndicator: View? = null
+    private var slideXAnim: SpringAnimation? = null
+    private var slideScaleAnim: SpringAnimation? = null
+    private var lastRenderedSignature: String = ""
+
     private var btnFast: TextView? = null
     private var btnDeep: TextView? = null
     private var btnAutoScroll: TextView? = null
@@ -93,7 +104,7 @@ class OverlayController(
     private var isPausedUi: Boolean = false
     private var currentMode: TranslationMode = TranslationMode.FAST_MLKIT
     private var currentSourceLang: String = if (initialSourceLang == "en") "en" else "zh"
-    private var autoScrollEnabled: Boolean = false
+    private var autoScrollEnabled: Boolean = initialAutoScroll
     private var lastTranslatedText: String = ""
 
     fun getCurrentMode(): TranslationMode = currentMode
@@ -217,6 +228,24 @@ class OverlayController(
         }
     }
 
+    /**
+     * Ẩn/hiện tức thời các hộp chữ dịch trong khoảnh khắc gọi takeScreenshot (~40-60ms)
+     * mà KHÔNG xóa view hay làm trắng màn hình -> triệt tiêu hiện tượng chớp tắt khi dịch liên tục.
+     */
+    fun setBoxesInvisibleForScreenshot(invisible: Boolean) {
+        val action = Runnable {
+            val targetVis = if (invisible) View.INVISIBLE else View.VISIBLE
+            for (v in boxViews) {
+                v.visibility = targetVis
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action.run()
+        } else {
+            mainHandler.post(action)
+        }
+    }
+
     fun setPillVisible(visible: Boolean) {
         mainHandler.post {
             pillRoot?.visibility = if (visible) View.VISIBLE else View.INVISIBLE
@@ -286,6 +315,12 @@ class OverlayController(
     fun dismiss() {
         mainHandler.post {
             removeBoxViewsInternal()
+            slideXAnim?.cancel()
+            slideScaleAnim?.cancel()
+            slideXAnim = null
+            slideScaleAnim = null
+            modeSegmentContainer = null
+            modeSlidingIndicator = null
             expandedPillContainer?.releaseBackdrop()
             val pill = pillRoot
             if (pill != null) {
@@ -309,7 +344,6 @@ class OverlayController(
             statusBadge = null
             loadingSpinner = null
             errorBanner = null
-            autoScrollEnabled = false
             onDismissed()
         }
     }
@@ -454,8 +488,74 @@ class OverlayController(
         ) { dismiss() }
 
         row1.addView(collapseBtn, weightedButtonParams(0.70f, 3))
-        row1.addView(btnFast, weightedButtonParams(1.18f, 3))
-        row1.addView(btnDeep, weightedButtonParams(0.78f, 3))
+
+        // Viên thuốc chỉ báo trượt đàn hồi (Elastic Liquid Glass Sliding Pill) cho [Nhanh | AI]
+        val segmentContainer = ModeSlideFrameLayout(
+            context = appContext,
+            touchSlop = touchSlop,
+            onSlideDrag = { rawOffsetX ->
+                val ind = modeSlidingIndicator ?: return@ModeSlideFrameLayout
+                val host = modeSegmentContainer ?: return@ModeSlideFrameLayout
+                val maxTx = max(0f, (host.width - ind.width).toFloat())
+                ind.translationX = (ind.translationX + rawOffsetX).coerceIn(0f, maxTx)
+            },
+            onSlideRelease = {
+                val ind = modeSlidingIndicator ?: return@ModeSlideFrameLayout
+                val host = modeSegmentContainer ?: return@ModeSlideFrameLayout
+                val center = ind.translationX + ind.width * 0.5f
+                val targetMode = if (center < host.width * 0.5f) {
+                    TranslationMode.FAST_MLKIT
+                } else {
+                    TranslationMode.DEEP_GEMINI
+                }
+                if (targetMode != currentMode || boxViews.isEmpty()) {
+                    currentMode = targetMode
+                    updateModeToggleVisuals(targetMode)
+                    onSwitchMode(targetMode)
+                } else {
+                    animateSlidingIndicator(targetMode == TranslationMode.FAST_MLKIT, animate = true)
+                }
+            }
+        )
+        modeSegmentContainer = segmentContainer
+
+        val slidingDrop = View(appContext).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(
+                    Color.parseColor("#45FFFFFF"),
+                    Color.parseColor("#28FFFFFF")
+                )
+            ).apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(999f)
+                setStroke(dp(1), Color.parseColor("#60FFFFFF"))
+            }
+        }
+        modeSlidingIndicator = slidingDrop
+        segmentContainer.addView(
+            slidingDrop,
+            FrameLayout.LayoutParams(dp(48), dp(31), Gravity.START or Gravity.CENTER_VERTICAL)
+        )
+
+        val tabsRow = LinearLayout(appContext).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        tabsRow.addView(btnFast, weightedButtonParams(1.15f, 0))
+        tabsRow.addView(btnDeep, weightedButtonParams(0.81f, 0))
+        segmentContainer.addView(
+            tabsRow,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        segmentContainer.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            animateSlidingIndicator(currentMode == TranslationMode.FAST_MLKIT, animate = false)
+        }
+
+        row1.addView(segmentContainer, weightedButtonParams(1.96f, 3))
         row1.addView(btnAutoScroll, weightedButtonParams(1.05f, 3))
         row1.addView(btnStop, weightedButtonParams(1.05f, 3))
         row1.addView(copyBtn, weightedButtonParams(1.05f, 3))
@@ -762,8 +862,22 @@ class OverlayController(
         srcHeight: Int,
         excludeBottomScreenPx: Int? = null
     ) {
-        removeBoxViewsInternal()
-        if (blocks.isEmpty()) return
+        if (blocks.isEmpty()) {
+            removeBoxViewsInternal()
+            return
+        }
+
+        // So sánh chữ ký nội dung/vị trí: nếu không đổi thì giữ nguyên overlay cũ để không chớp tắt!
+        val newSignature = blocks.joinToString("|") {
+            "${it.translatedText.trim()}@${it.boundingBox.left / 16},${it.boundingBox.top / 16}"
+        }
+        if (newSignature == lastRenderedSignature && boxViews.isNotEmpty()) {
+            setBoxesInvisibleForScreenshot(false)
+            return
+        }
+
+        val oldBoxViews = boxViews.toList()
+        val newBoxViews = mutableListOf<View>()
 
         val bounds = windowManager.currentWindowMetrics.bounds
         val screenW = bounds.width()
@@ -943,12 +1057,22 @@ class OverlayController(
                 flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
             }
 
+            boxView.alpha = 0f
             runCatching {
                 windowManager.addView(boxView, params)
-                boxViews.add(boxView)
+                newBoxViews.add(boxView)
+                boxView.animate().alpha(1f).setDuration(110L).start()
             }.onFailure { err ->
                 Log.e(TAG, "Lỗi addView box overlay", err)
             }
+        }
+
+        // Swap mượt: thêm toàn bộ box mới trước rồi mới gỡ box cũ để không có khoảng trống trắng
+        boxViews.clear()
+        boxViews.addAll(newBoxViews)
+        lastRenderedSignature = newSignature
+        for (old in oldBoxViews) {
+            safeRemoveView(old)
         }
     }
 
@@ -957,6 +1081,7 @@ class OverlayController(
             safeRemoveView(v)
         }
         boxViews.clear()
+        lastRenderedSignature = ""
     }
 
     private fun safeRemoveView(view: View) {
@@ -1082,15 +1207,73 @@ class OverlayController(
         val fastSelected = activeMode == TranslationMode.FAST_MLKIT
         btnFast?.apply {
             setTextColor(if (fastSelected) Color.parseColor("#FFFFFF") else Color.parseColor("#A1A1AA"))
-            background = if (fastSelected) roundedBg("#38FFFFFF", 999f) else null
-            if (fastSelected) animateActivePill(this)
+            background = null
         }
         btnDeep?.apply {
             setTextColor(if (!fastSelected) Color.parseColor("#FFFFFF") else Color.parseColor("#A1A1AA"))
-            background = if (!fastSelected) roundedBg("#38FFFFFF", 999f) else null
-            if (!fastSelected) animateActivePill(this)
+            background = null
         }
+        animateSlidingIndicator(toFast = fastSelected, animate = true)
         updateDockButtonsVisuals()
+    }
+
+    private fun animateSlidingIndicator(toFast: Boolean, animate: Boolean) {
+        val ind = modeSlidingIndicator ?: return
+        val targetView = (if (toFast) btnFast else btnDeep) ?: return
+        if (targetView.width <= 0) return
+
+        val targetX = targetView.left.toFloat()
+        val targetW = targetView.width
+        val lp = ind.layoutParams ?: return
+
+        if (!animate) {
+            slideXAnim?.cancel()
+            slideScaleAnim?.cancel()
+            lp.width = targetW
+            ind.layoutParams = lp
+            ind.translationX = targetX
+            ind.scaleX = 1f
+            return
+        }
+
+        // Chiều rộng khớp nút đích mượt mà
+        val startW = lp.width.coerceAtLeast(1)
+        if (startW != targetW) {
+            ValueAnimator.ofInt(startW, targetW).apply {
+                duration = 180L
+                addUpdateListener { anim ->
+                    val w = anim.animatedValue as Int
+                    val curLp = ind.layoutParams ?: return@addUpdateListener
+                    if (curLp.width != w) {
+                        curLp.width = w
+                        ind.layoutParams = curLp
+                    }
+                }
+                start()
+            }
+        }
+
+        // Trượt đàn hồi bằng SpringAnimation
+        slideXAnim?.cancel()
+        slideXAnim = SpringAnimation(ind, DynamicAnimation.TRANSLATION_X, targetX).apply {
+            spring = SpringForce(targetX).apply {
+                dampingRatio = SpringForce.DAMPING_RATIO_MEDIUM_BOUNCY
+                stiffness = SpringForce.STIFFNESS_MEDIUM
+            }
+            start()
+        }
+
+        // Giãn nhẹ chiều rộng (scaleX 1.15f) giữa quãng đường rồi nảy đàn hồi về 1.0f
+        slideScaleAnim?.cancel()
+        ind.animate().scaleX(1.15f).setDuration(65L).withEndAction {
+            slideScaleAnim = SpringAnimation(ind, DynamicAnimation.SCALE_X, 1f).apply {
+                spring = SpringForce(1f).apply {
+                    dampingRatio = SpringForce.DAMPING_RATIO_MEDIUM_BOUNCY
+                    stiffness = SpringForce.STIFFNESS_MEDIUM
+                }
+                start()
+            }
+        }.start()
     }
 
     private fun updateAutoScrollVisuals(enabled: Boolean) {
@@ -1192,6 +1375,63 @@ class OverlayController(
     companion object {
         private const val TAG = "OverlayController"
         private const val LONG_PRESS_COPY_MS = 500L
+    }
+}
+
+/**
+ * Segmented FrameLayout cho [Nhanh | AI] cho phép vuốt ngón tay trực tiếp để kéo giọt kính trượt.
+ */
+private class ModeSlideFrameLayout(
+    context: Context,
+    private val touchSlop: Int,
+    private val onSlideDrag: (Float) -> Unit,
+    private val onSlideRelease: () -> Unit
+) : FrameLayout(context) {
+
+    private var downX = 0f
+    private var lastX = 0f
+    private var isSliding = false
+
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downX = ev.rawX
+                lastX = ev.rawX
+                isSliding = false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (kotlin.math.abs(ev.rawX - downX) > touchSlop) {
+                    isSliding = true
+                    lastX = ev.rawX
+                    return true
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                isSliding = false
+            }
+        }
+        return super.onInterceptTouchEvent(ev)
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_MOVE -> {
+                if (isSliding) {
+                    val dx = event.rawX - lastX
+                    lastX = event.rawX
+                    onSlideDrag(dx)
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (isSliding) {
+                    isSliding = false
+                    onSlideRelease()
+                }
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
     }
 }
 
