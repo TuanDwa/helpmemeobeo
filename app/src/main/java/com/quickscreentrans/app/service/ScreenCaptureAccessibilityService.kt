@@ -110,7 +110,13 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
 
         when (event.eventType) {
             AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED -> {
-                if (isReplacingText || app.isCircleModeActive) return
+                if (app.isCircleModeActive) {
+                    app.circleToAskOverlayController.updateKeyboardHeightFromAccessibility(
+                        getCurrentImeHeightPx()
+                    )
+                    return
+                }
+                if (isReplacingText) return
                 if (shouldIgnorePackageSwitch(pkg)) return
                 val changedApp = currentForegroundPackage != null && currentForegroundPackage != pkg
                 currentForegroundPackage = pkg
@@ -169,6 +175,16 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
             AccessibilityEvent.TYPE_VIEW_FOCUSED,
             AccessibilityEvent.TYPE_VIEW_CLICKED,
             AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED -> {
+                if (app.isCircleModeActive) {
+                    if (event.eventType == AccessibilityEvent.TYPE_VIEW_FOCUSED ||
+                        event.eventType == AccessibilityEvent.TYPE_VIEW_CLICKED
+                    ) {
+                        app.circleToAskOverlayController.updateKeyboardHeightFromAccessibility(
+                            getCurrentImeHeightPx()
+                        )
+                    }
+                    return
+                }
                 if (!app.settingsRepository.isChatTranslateEnabledSync()) {
                     app.chatOverlayController.hide()
                     return
@@ -178,7 +194,13 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
             }
 
             AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> {
-                if (isReplacingText || app.isCircleModeActive) return
+                if (app.isCircleModeActive) {
+                    app.circleToAskOverlayController.updateKeyboardHeightFromAccessibility(
+                        getCurrentImeHeightPx()
+                    )
+                    return
+                }
+                if (isReplacingText) return
                 if (app.overlayController.isShowing() && isLauncherPackage(pkg) && !isPausedOnHome) {
                     cancelPendingInternal()
                     activeTargetPackage = null
@@ -246,6 +268,26 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
         return runCatching {
             windows?.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } == true
         }.getOrDefault(false)
+    }
+
+    private fun getCurrentImeHeightPx(): Int {
+        val screenH = runCatching {
+            val wm = getSystemService(Context.WINDOW_SERVICE) as? android.view.WindowManager
+            wm?.currentWindowMetrics?.bounds?.height() ?: resources.displayMetrics.heightPixels
+        }.getOrElse { resources.displayMetrics.heightPixels }
+        if (screenH <= 0) return 0
+
+        val imeWindow = runCatching {
+            windows?.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+        }.getOrNull() ?: return 0
+
+        val rect = Rect()
+        runCatching { imeWindow.getBoundsInScreen(rect) }
+        return if (!rect.isEmpty && rect.top in 1 until screenH) {
+            (screenH - rect.top).coerceIn(0, (screenH * 0.70f).toInt())
+        } else {
+            0
+        }
     }
 
     private fun getImeExclusionTopPx(screenHeightPx: Int): Int? {
@@ -1055,6 +1097,8 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
             service.startCircleToAsk()
             return true
         }
+
+        fun queryCurrentImeHeightPx(): Int = activeRef?.get()?.getCurrentImeHeightPx() ?: 0
 
         fun requestQuickRecapture(mode: TranslationMode) {
             activeRef?.get()?.quickRecapture(mode)

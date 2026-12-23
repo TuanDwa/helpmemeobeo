@@ -127,6 +127,9 @@ class TranslationEngine(
     fun encodeCroppedBitmapToBase64Jpeg(bitmap: Bitmap): String =
         geminiProvider.encodeCroppedBitmapToBase64Jpeg(bitmap)
 
+    suspend fun extractTextFromCroppedBitmap(bitmap: Bitmap): Result<String> =
+        runCatching { mlKitProvider.extractText(bitmap).trim() }
+
     suspend fun askCircleQuestion(
         croppedJpegBase64: String?,
         question: String,

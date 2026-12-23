@@ -74,9 +74,9 @@ class OverlayController(
     private enum class PillDockState { TOP_CENTER, DOCK_RIGHT, DOCK_LEFT }
 
     private var expandedPillContainer: LiquidGlassFrameLayout? = null
-    private var compactIslandContainer: LiquidGlassFrameLayout? = null
-    private var compactModeLabel: TextView? = null
-    private var compactScrollDot: View? = null
+    private var compactIslandContainer: FrameLayout? = null
+    private var dockPauseBtn: TextView? = null
+    private var dockExpandBtn: TextView? = null
 
     private var btnFast: TextView? = null
     private var btnDeep: TextView? = null
@@ -90,6 +90,7 @@ class OverlayController(
 
     private var dockState: PillDockState = PillDockState.TOP_CENTER
     private var dockedY: Int = -1
+    private var isPausedUi: Boolean = false
     private var currentMode: TranslationMode = TranslationMode.FAST_MLKIT
     private var currentSourceLang: String = if (initialSourceLang == "en") "en" else "zh"
     private var autoScrollEnabled: Boolean = false
@@ -139,12 +140,14 @@ class OverlayController(
             }
 
             currentMode = mode
+            isPausedUi = false
             ensurePillAttached()
             pillRoot?.visibility = View.VISIBLE
             updateIslandVisibility()
             updateModeToggleVisuals(mode)
             updateLangPairVisuals()
             updateAutoScrollVisuals(autoScrollEnabled)
+            updateDockButtonsVisuals()
             loadingSpinner?.visibility = View.VISIBLE
             statusBadge?.text = if (mode == TranslationMode.DEEP_GEMINI) "Đang dịch AI..." else "Đang dịch..."
             errorBanner?.visibility = View.GONE
@@ -162,12 +165,14 @@ class OverlayController(
             pillRoot?.visibility = View.VISIBLE
 
             currentMode = result.mode
+            isPausedUi = false
             lastTranslatedText = if (result.isError) "" else result.translatedText
 
             updateIslandVisibility()
             updateModeToggleVisuals(result.mode)
             updateLangPairVisuals()
             updateAutoScrollVisuals(autoScrollEnabled)
+            updateDockButtonsVisuals()
             loadingSpinner?.visibility = View.GONE
 
             val srcName = SupportedLanguages.displayName(result.detectedSourceLang)
@@ -282,7 +287,6 @@ class OverlayController(
         mainHandler.post {
             removeBoxViewsInternal()
             expandedPillContainer?.releaseBackdrop()
-            compactIslandContainer?.releaseBackdrop()
             val pill = pillRoot
             if (pill != null) {
                 safeRemoveView(pill)
@@ -291,10 +295,11 @@ class OverlayController(
             }
             expandedPillContainer = null
             compactIslandContainer = null
-            compactModeLabel = null
-            compactScrollDot = null
+            dockPauseBtn = null
+            dockExpandBtn = null
             dockState = PillDockState.TOP_CENTER
             dockedY = -1
+            isPausedUi = false
             btnFast = null
             btnDeep = null
             btnAutoScroll = null
@@ -420,8 +425,10 @@ class OverlayController(
             bgHex = "#2AFB7185",
             textHex = "#FDA4AF"
         ) {
+            isPausedUi = true
             autoScrollEnabled = false
             updateAutoScrollVisuals(false)
+            updateDockButtonsVisuals()
             loadingSpinner?.visibility = View.GONE
             removeBoxViewsInternal()
             statusBadge?.text = "Đã tạm dừng"
@@ -554,170 +561,99 @@ class OverlayController(
         )
         expandedPillContainer = expandedGlass
 
-        // === 2. Trạng thái NÉP HÔNG (Side-Docked Pill: kéo dọc tự do, bấm ⇆ đổi Trái/Phải) ===
-        val compactGlass = LiquidGlassFrameLayout(appContext, radiusDp = 999f).apply {
-            visibility = View.GONE
-            elevation = dpF(16f)
-        }
-
-        val compactRow = LinearLayout(appContext).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = dp(40)
-            setPadding(dp(10), dp(3), dp(5), dp(3))
-        }
-
-        val expandArea = LinearLayout(appContext).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(2), dp(5), dp(8), dp(5))
-        }
-
-        // Hỗ trợ nhấn giữ kéo trượt dọc theo 2 bên hông + chạm thường để mở rộng lại
-        var dragStartRawY = 0f
-        var dragStartParamY = 0
-        var dragged = false
-        expandArea.setOnTouchListener { v, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    val screenH = windowManager.currentWindowMetrics.bounds.height()
-                    if (dockedY < 0) dockedY = (screenH * 0.28f).toInt()
-                    dragStartRawY = event.rawY
-                    dragStartParamY = pillLayoutParams?.y ?: dockedY
-                    dragged = false
-                    v.animate().scaleX(0.95f).scaleY(0.95f).setDuration(90L).start()
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val dy = event.rawY - dragStartRawY
-                    if (kotlin.math.abs(dy) > touchSlop) {
-                        dragged = true
-                        val screenH = windowManager.currentWindowMetrics.bounds.height()
-                        val minY = getStatusBarHeightPx() + dp(12)
-                        val maxY = max(minY, screenH - dp(110))
-                        dockedY = (dragStartParamY + dy.toInt()).coerceIn(minY, maxY)
-                        applyDockPositionInternal()
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP -> {
-                    v.animate().scaleX(1f).scaleY(1f).setDuration(180L)
-                        .setInterpolator(OvershootInterpolator(1.5f)).start()
-                    if (!dragged) {
-                        dockState = PillDockState.TOP_CENTER
-                        updateIslandVisibility()
-                        applyDockPositionInternal()
-                    }
-                    true
-                }
-                MotionEvent.ACTION_CANCEL -> {
-                    v.animate().scaleX(1f).scaleY(1f).setDuration(150L).start()
-                    true
-                }
-                else -> false
-            }
-        }
-
-        compactScrollDot = View(appContext).apply {
-            background = roundedBg("#38BDF8", 999f)
-        }
-        compactModeLabel = TextView(appContext).apply {
-            text = "Mở"
-            isSingleLine = true
-            maxLines = 1
-            setTextColor(Color.parseColor("#FFFFFF"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setTypeface(typeface, Typeface.BOLD)
-        }
-
-        expandArea.addView(
-            compactScrollDot,
-            LinearLayout.LayoutParams(dp(8), dp(8)).apply { marginEnd = dp(6) }
-        )
-        expandArea.addView(
-            compactModeLabel,
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        )
-
-        val flipSideBtn = TextView(appContext).apply {
-            text = "⇆"
-            isSingleLine = true
-            maxLines = 1
-            gravity = Gravity.CENTER
-            minWidth = dp(34)
-            minimumWidth = dp(34)
-            setTextColor(Color.parseColor("#F4F4F5"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setTypeface(typeface, Typeface.BOLD)
-            background = roundedBg("#2EFFFFFF", 999f)
-            attachSpringPress(this)
-            setOnClickListener {
-                dockState = if (dockState == PillDockState.DOCK_RIGHT) {
+        // === 2. Viên thuốc thu gọn siêu nhỏ dạng Liquid Glass [ ✕ | ⏸ | > ] nép sát mép ===
+        val miniDock = DraggableDockPill(
+            context = appContext,
+            touchSlop = touchSlop,
+            onDragStart = {
+                val screenH = windowManager.currentWindowMetrics.bounds.height()
+                if (dockedY < 0) dockedY = (screenH * 0.28f).toInt()
+                pillLayoutParams?.y ?: dockedY
+            },
+            onDragMoveY = { newY ->
+                val screenH = windowManager.currentWindowMetrics.bounds.height()
+                val minY = getStatusBarHeightPx() + dp(12)
+                val maxY = max(minY, screenH - dp(80))
+                dockedY = newY.coerceIn(minY, maxY)
+                applyDockPositionInternal()
+            },
+            onDragEndRawX = { rawX ->
+                val screenW = windowManager.currentWindowMetrics.bounds.width()
+                dockState = if (rawX < screenW * 0.5f) {
                     PillDockState.DOCK_LEFT
                 } else {
                     PillDockState.DOCK_RIGHT
                 }
+                updateDockButtonsVisuals()
                 applyDockPositionInternal()
+            }
+        ).apply {
+            visibility = View.GONE
+            elevation = dpF(14f)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(999f)
+                setColor(Color.parseColor("#C8141418"))
+                setStroke(dp(1), Color.parseColor("#45FFFFFF"))
             }
         }
 
-        val compactCloseBtn = TextView(appContext).apply {
-            text = "✕"
-            isSingleLine = true
-            maxLines = 1
-            gravity = Gravity.CENTER
-            minWidth = dp(34)
-            minimumWidth = dp(34)
-            setTextColor(Color.parseColor("#F4F4F5"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTypeface(typeface, Typeface.BOLD)
-            background = roundedBg("#2AFFFFFF", 999f)
-            attachSpringPress(this)
-            setOnClickListener { dismiss() }
+        val miniRow = LinearLayout(appContext).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(3), dp(3), dp(3), dp(3))
         }
 
-        compactRow.addView(
-            expandArea,
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        )
-        compactRow.addView(
-            flipSideBtn,
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                dp(32)
-            ).apply { marginEnd = dp(4) }
-        )
-        compactRow.addView(
-            compactCloseBtn,
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                dp(32)
-            )
-        )
-        compactGlass.addView(
-            compactRow,
+        val miniCloseBtn = createMiniDockIcon("✕", "#24FFFFFF", "#F4F4F5", 12f) {
+            dismiss()
+        }
+        val miniPauseBtn = createMiniDockIcon("⏸", "#383B82F6", "#FFFFFF", 12.5f) {
+            if (isPausedUi) {
+                isPausedUi = false
+                updateDockButtonsVisuals()
+                onSwitchMode(currentMode)
+            } else {
+                isPausedUi = true
+                autoScrollEnabled = false
+                updateAutoScrollVisuals(false)
+                updateDockButtonsVisuals()
+                removeBoxViewsInternal()
+                statusBadge?.text = "Đã tạm dừng"
+                onStopPause()
+                Toast.makeText(appContext, "Đã tạm dừng dịch", Toast.LENGTH_SHORT).show()
+            }
+        }
+        dockPauseBtn = miniPauseBtn
+
+        val miniExpandBtn = createMiniDockIcon("<", "#24FFFFFF", "#F4F4F5", 14f) {
+            dockState = PillDockState.TOP_CENTER
+            updateIslandVisibility()
+            applyDockPositionInternal()
+        }
+        dockExpandBtn = miniExpandBtn
+
+        miniRow.addView(miniCloseBtn, LinearLayout.LayoutParams(dp(32), dp(32)).apply { marginEnd = dp(4) })
+        miniRow.addView(miniPauseBtn, LinearLayout.LayoutParams(dp(32), dp(32)).apply { marginEnd = dp(4) })
+        miniRow.addView(miniExpandBtn, LinearLayout.LayoutParams(dp(32), dp(32)))
+
+        miniDock.addView(
+            miniRow,
             FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
+                dp(38)
             )
         )
-        compactIslandContainer = compactGlass
+        compactIslandContainer = miniDock
 
         topColumn.addView(
             expandedGlass,
             LinearLayout.LayoutParams(pillWidth, ViewGroup.LayoutParams.WRAP_CONTENT)
         )
         topColumn.addView(
-            compactGlass,
+            miniDock,
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
+                dp(38)
             )
         )
 
@@ -1116,6 +1052,32 @@ class OverlayController(
         btnLangPair?.text = langPairLabel(currentSourceLang)
     }
 
+    private fun createMiniDockIcon(
+        label: String,
+        bgHex: String,
+        textHex: String,
+        textSp: Float,
+        onClick: () -> Unit
+    ): TextView = TextView(appContext).apply {
+        text = label
+        isSingleLine = true
+        gravity = Gravity.CENTER
+        setTextColor(Color.parseColor(textHex))
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, textSp)
+        setTypeface(typeface, Typeface.BOLD)
+        background = roundedBg(bgHex, 999f)
+        attachSpringPress(this)
+        setOnClickListener { onClick() }
+    }
+
+    private fun updateDockButtonsVisuals() {
+        dockPauseBtn?.apply {
+            text = if (isPausedUi) "▶" else "⏸"
+            background = roundedBg(if (isPausedUi) "#38F59E0B" else "#383B82F6", 999f)
+        }
+        dockExpandBtn?.text = if (dockState == PillDockState.DOCK_LEFT) ">" else "<"
+    }
+
     private fun updateModeToggleVisuals(activeMode: TranslationMode) {
         val fastSelected = activeMode == TranslationMode.FAST_MLKIT
         btnFast?.apply {
@@ -1128,8 +1090,7 @@ class OverlayController(
             background = if (!fastSelected) roundedBg("#38FFFFFF", 999f) else null
             if (!fastSelected) animateActivePill(this)
         }
-        compactModeLabel?.text = if (fastSelected) "Nhanh" else "AI"
-        updateCompactDot()
+        updateDockButtonsVisuals()
     }
 
     private fun updateAutoScrollVisuals(enabled: Boolean) {
@@ -1138,7 +1099,7 @@ class OverlayController(
             background = if (enabled) roundedBg("#38FFFFFF", 999f) else null
             if (enabled) animateActivePill(this)
         }
-        updateCompactDot()
+        updateDockButtonsVisuals()
     }
 
     private fun animateActivePill(view: View) {
@@ -1151,15 +1112,6 @@ class OverlayController(
             .alpha(1f)
             .setDuration(140L)
             .start()
-    }
-
-    private fun updateCompactDot() {
-        val colorHex = when {
-            autoScrollEnabled -> "#34D399"
-            currentMode == TranslationMode.DEEP_GEMINI -> "#FBBF24"
-            else -> "#38BDF8"
-        }
-        compactScrollDot?.background = roundedBg(colorHex, 999f)
     }
 
     private fun copyToClipboard(label: String, content: String?, toastMsg: String) {
@@ -1240,6 +1192,73 @@ class OverlayController(
     companion object {
         private const val TAG = "OverlayController"
         private const val LONG_PRESS_COPY_MS = 500L
+    }
+}
+
+/**
+ * Container cho viên thuốc thu gọn siêu nhỏ [ ✕ | ⏸ | > ] hỗ trợ kéo trượt dọc/ngang
+ * mà vẫn để các nút bấm bên trong nhận short tap bình thường.
+ */
+private class DraggableDockPill(
+    context: Context,
+    private val touchSlop: Int,
+    private val onDragStart: () -> Int,
+    private val onDragMoveY: (Int) -> Unit,
+    private val onDragEndRawX: (Float) -> Unit
+) : FrameLayout(context) {
+
+    private var downRawX = 0f
+    private var downRawY = 0f
+    private var startParamY = 0
+    private var isDragging = false
+
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downRawX = ev.rawX
+                downRawY = ev.rawY
+                startParamY = onDragStart()
+                isDragging = false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dist = kotlin.math.hypot(
+                    (ev.rawX - downRawX).toDouble(),
+                    (ev.rawY - downRawY).toDouble()
+                )
+                if (dist > touchSlop) {
+                    isDragging = true
+                    return true
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                isDragging = false
+            }
+        }
+        return super.onInterceptTouchEvent(ev)
+    }
+
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_MOVE -> {
+                if (isDragging) {
+                    val dy = (event.rawY - downRawY).toInt()
+                    onDragMoveY(startParamY + dy)
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                if (isDragging) {
+                    isDragging = false
+                    onDragEndRawX(event.rawX)
+                }
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                isDragging = false
+                return true
+            }
+        }
+        return super.onTouchEvent(event)
     }
 }
 

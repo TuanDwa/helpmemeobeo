@@ -143,6 +143,15 @@ class QuickScreenTransApp : Application() {
             encodeCropToBase64 = { bmp ->
                 translationEngine.encodeCroppedBitmapToBase64Jpeg(bmp)
             },
+            onExtractTextFromCrop = { bmp, onDone ->
+                appScope.launch {
+                    val result = translationEngine.extractTextFromCroppedBitmap(bmp)
+                    onDone(result)
+                }
+            },
+            queryImeHeightPx = {
+                ScreenCaptureAccessibilityService.queryCurrentImeHeightPx()
+            },
             onSendQuestion = { croppedJpegBase64, question, onComplete ->
                 appScope.launch {
                     val settings = settingsRepository.getCurrentSettings()

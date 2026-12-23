@@ -6,12 +6,14 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.DashPathEffect
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
-import android.graphics.Rect
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
@@ -42,21 +44,27 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import com.quickscreentrans.app.data.CircleChatHistoryStore
 import com.quickscreentrans.app.data.CircleChatTurn
 import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Quản lý luồng "Khoanh AI" (Circle-to-Ask) thay thế Mi CTS trên Xiaomi HyperOS:
- * 1. Đóng băng khung hình và cho phép khoanh tròn tự do hoặc kéo khung chữ nhật.
- * 2. Cắt ảnh vùng khoanh chỉ trong RAM (tuyệt đối không lưu MediaStore/Gallery), gọi recycle() ngay.
- * 3. Mở Mini Bottom Sheet Overlay kiểu Liquid Glass iPhone với lịch sử chat đa lượt bền vững.
+ * Giao diện "Khoanh AI" chuẩn phong cách Google Circle to Search (CTS):
+ * 1. Vùng khoanh sáng rõ kèm 4 góc bo trắng (L-shaped rounded corners) + viền glow đa sắc.
+ * 2. Nút nổi dưới khung khoanh: [ Hỏi AI ] và [ Chọn chữ ] (OCR nhanh copy Clipboard).
+ * 3. Bottom Sheet tối đặc (#FF18191E) tự nhảy lên ngay trên đỉnh bàn phím ảo (dual IME detection:
+ *    WindowInsetsCompat.Type.ime() + AccessibilityWindowInfo.TYPE_INPUT_METHOD).
+ * 4. Giữ nguyên lịch sử hội thoại bền vững (Multi-turn Chat) + Render Markdown sạch.
  */
 class CircleToAskOverlayController(
     private val appContext: Context,
     private val historyStore: CircleChatHistoryStore,
     private val encodeCropToBase64: (Bitmap) -> String,
+    private val onExtractTextFromCrop: (Bitmap, (Result<String>) -> Unit) -> Unit,
+    private val queryImeHeightPx: () -> Int,
     private val onSendQuestion: (croppedJpegBase64: String?, question: String, onComplete: (Result<String>) -> Unit) -> Unit,
     private val onClosed: () -> Unit
 ) {
@@ -66,22 +74,57 @@ class CircleToAskOverlayController(
         appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
     private var selectionRoot: View? = null
+    private var selectionActionPill: View? = null
     private var sheetRoot: View? = null
+    private var sheetLayoutParams: WindowManager.LayoutParams? = null
     private var messagesContainer: LinearLayout? = null
     private var messagesScroll: ScrollView? = null
     private var inputField: EditText? = null
     private var sendBtn: TextView? = null
     private var loadingSpinner: ProgressBar? = null
     private var thumbnailView: ImageView? = null
-    private var previewRow: View? = null
 
     private var frozenBitmap: Bitmap? = null
     private var thumbnailBitmap: Bitmap? = null
     private var pendingCropBase64: String? = null
+    private var selectedRectInView: RectF? = null
+    private var selectionViewW: Int = 0
+    private var selectionViewH: Int = 0
+
+    private var insetsImeHeightPx: Int = 0
+    private var a11yImeHeightPx: Int = 0
+    private var currentAppliedImePx: Int = -1
+    private var maxScrollHeightPx: Int = dp(230)
+
     private var lastModelReply: String = ""
     private var isSending: Boolean = false
 
+    private val imeCheckRunnable1 = Runnable {
+        if (sheetRoot != null) {
+            a11yImeHeightPx = queryImeHeightPx()
+            applyKeyboardOffset()
+        }
+    }
+    private val imeCheckRunnable2 = Runnable {
+        if (sheetRoot != null) {
+            a11yImeHeightPx = queryImeHeightPx()
+            applyKeyboardOffset()
+        }
+    }
+
     fun isActive(): Boolean = selectionRoot != null || sheetRoot != null
+
+    /**
+     * Cơ chế dự phòng đọc chiều cao bàn phím từ AccessibilityService.getWindows()
+     * đảm bảo khung Khoanh AI luôn nhảy lên trên bàn phím trên Xiaomi HyperOS.
+     */
+    fun updateKeyboardHeightFromAccessibility(heightPx: Int) {
+        mainHandler.post {
+            if (sheetRoot == null) return@post
+            a11yImeHeightPx = heightPx.coerceAtLeast(0)
+            applyKeyboardOffset()
+        }
+    }
 
     fun startSelection(screenshotBitmap: Bitmap) {
         mainHandler.post {
@@ -113,9 +156,80 @@ class CircleToAskOverlayController(
                 )
             )
 
-            val selectorView = CircleSelectionView(appContext) { rectInView, viewW, viewH ->
-                handleRegionSelected(rectInView, viewW, viewH)
+            // Nút viên thuốc nổi xuất hiện ngay dưới vùng vừa khoanh: [ Hỏi AI | Chọn chữ ]
+            val actionPill = LinearLayout(appContext).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                visibility = View.GONE
+                setPadding(dp(6), dp(5), dp(6), dp(5))
+                elevation = dpF(16f)
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dpF(999f)
+                    setColor(Color.parseColor("#E618191E"))
+                    setStroke(dp(1), Color.parseColor("#44FFFFFF"))
+                }
             }
+            selectionActionPill = actionPill
+
+            val askAiBtn = TextView(appContext).apply {
+                text = "✦ Hỏi AI"
+                isSingleLine = true
+                gravity = Gravity.CENTER
+                setTextColor(Color.parseColor("#04101E"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                background = roundedBg("#E638BDF8", 999f)
+                attachSpringPress(this)
+                setOnClickListener {
+                    val rect = selectedRectInView ?: return@setOnClickListener
+                    handleRegionSelected(rect, selectionViewW, selectionViewH)
+                }
+            }
+            val selectTextBtn = TextView(appContext).apply {
+                text = "Chọn chữ"
+                isSingleLine = true
+                gravity = Gravity.CENTER
+                setTextColor(Color.parseColor("#F4F4F5"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                setTypeface(typeface, Typeface.BOLD)
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                background = roundedBg("#2EFFFFFF", 999f)
+                attachSpringPress(this)
+                setOnClickListener {
+                    val rect = selectedRectInView ?: return@setOnClickListener
+                    handleSelectTextFromRegion(rect, selectionViewW, selectionViewH)
+                }
+            }
+            actionPill.addView(
+                askAiBtn,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { marginEnd = dp(6) }
+            )
+            actionPill.addView(
+                selectTextBtn,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+
+            val selectorView = CircleSelectionView(
+                context = appContext,
+                onDragStarted = {
+                    selectedRectInView = null
+                    actionPill.visibility = View.GONE
+                },
+                onRegionLocked = { rectInView, viewW, viewH ->
+                    selectedRectInView = RectF(rectInView)
+                    selectionViewW = viewW
+                    selectionViewH = viewH
+                    positionActionPillBelowRect(actionPill, rectInView, viewW, viewH)
+                }
+            )
             root.addView(
                 selectorView,
                 FrameLayout.LayoutParams(
@@ -123,8 +237,16 @@ class CircleToAskOverlayController(
                     ViewGroup.LayoutParams.MATCH_PARENT
                 )
             )
+            root.addView(
+                actionPill,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP or Gravity.START
+                )
+            )
 
-            // Thanh hướng dẫn Kính lỏng ở phía trên
+            // Thanh hướng dẫn gọn ở mép trên: Khoanh vùng | Cả màn hình | Hủy ✕
             val topGlass = LiquidGlassFrameLayout(appContext, radiusDp = 999f).apply {
                 elevation = dpF(14f)
             }
@@ -231,6 +353,81 @@ class CircleToAskOverlayController(
         }
     }
 
+    private fun positionActionPillBelowRect(
+        actionPill: View,
+        rect: RectF,
+        viewW: Int,
+        viewH: Int
+    ) {
+        actionPill.visibility = View.VISIBLE
+        actionPill.measure(
+            View.MeasureSpec.makeMeasureSpec(viewW, View.MeasureSpec.AT_MOST),
+            View.MeasureSpec.makeMeasureSpec(viewH, View.MeasureSpec.AT_MOST)
+        )
+        val pw = actionPill.measuredWidth
+        val ph = actionPill.measuredHeight
+        val lp = actionPill.layoutParams as? FrameLayout.LayoutParams ?: return
+        val desiredLeft = (rect.centerX() - pw * 0.5f).toInt()
+        lp.leftMargin = desiredLeft.coerceIn(dp(12), max(dp(12), viewW - pw - dp(12)))
+        val belowTop = (rect.bottom + dp(12)).toInt()
+        val aboveTop = (rect.top - ph - dp(12)).toInt()
+        lp.topMargin = if (belowTop + ph <= viewH - dp(24)) {
+            belowTop
+        } else {
+            aboveTop.coerceIn(getStatusBarHeightPx() + dp(60), max(getStatusBarHeightPx() + dp(60), viewH - ph - dp(20)))
+        }
+        actionPill.layoutParams = lp
+    }
+
+    private fun handleSelectTextFromRegion(rectInView: RectF, viewW: Int, viewH: Int) {
+        val src = frozenBitmap ?: return
+        if (src.isRecycled || viewW <= 0 || viewH <= 0) {
+            closeAllInternal(notifyClosed = true)
+            return
+        }
+
+        val scaleX = src.width.toFloat() / viewW.toFloat()
+        val scaleY = src.height.toFloat() / viewH.toFloat()
+        val left = (rectInView.left * scaleX).toInt().coerceIn(0, src.width - 2)
+        val top = (rectInView.top * scaleY).toInt().coerceIn(0, src.height - 2)
+        val right = (rectInView.right * scaleX).toInt().coerceIn(left + 1, src.width)
+        val bottom = (rectInView.bottom * scaleY).toInt().coerceIn(top + 1, src.height)
+
+        val ocrBitmap = runCatching {
+            Bitmap.createBitmap(src, left, top, (right - left).coerceAtLeast(1), (bottom - top).coerceAtLeast(1))
+        }.getOrNull()
+
+        removeSelectionView()
+        safeRecycle(frozenBitmap)
+        frozenBitmap = null
+
+        if (ocrBitmap == null) {
+            Toast.makeText(appContext, "Không thể cắt vùng chọn chữ.", Toast.LENGTH_SHORT).show()
+            closeAllInternal(notifyClosed = true)
+            return
+        }
+
+        Toast.makeText(appContext, "Đang quét chữ trong vùng chọn...", Toast.LENGTH_SHORT).show()
+        onExtractTextFromCrop(ocrBitmap) { result ->
+            safeRecycle(ocrBitmap)
+            mainHandler.post {
+                result.fold(
+                    onSuccess = { extracted ->
+                        if (extracted.isNotBlank()) {
+                            copyToClipboard("QuickScreenTrans-OCR", extracted, "Đã copy chữ đã chọn")
+                        } else {
+                            Toast.makeText(appContext, "Không tìm thấy chữ trong vùng chọn.", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onFailure = {
+                        Toast.makeText(appContext, "Lỗi nhận diện chữ.", Toast.LENGTH_SHORT).show()
+                    }
+                )
+                closeAllInternal(notifyClosed = true)
+            }
+        }
+    }
+
     private fun handleFullScreenSelected() {
         val src = frozenBitmap ?: return
         if (src.isRecycled) {
@@ -287,7 +484,6 @@ class CircleToAskOverlayController(
             cropped = Bitmap.createBitmap(src, left, top, cropW, cropH)
             pendingCropBase64 = encodeCropToBase64(cropped)
 
-            // Tạo thumbnail nhỏ (<= 140px) chỉ lưu trong RAM
             val thumbMax = 140
             val thumbScale = min(1f, thumbMax.toFloat() / max(cropW, cropH).toFloat())
             val tW = max(1, (cropW * thumbScale).toInt())
@@ -306,7 +502,6 @@ class CircleToAskOverlayController(
         } finally {
             safeRecycle(cropped)
             removeSelectionView()
-            // Giải phóng NGAY ảnh chụp màn hình gốc sau khi đã gỡ ImageView để tránh crash recycled bitmap
             safeRecycle(frozenBitmap)
             frozenBitmap = null
         }
@@ -317,172 +512,89 @@ class CircleToAskOverlayController(
 
     private fun showChatSheet() {
         removeSheetView()
+        insetsImeHeightPx = 0
+        a11yImeHeightPx = 0
+        currentAppliedImePx = -1
+        maxScrollHeightPx = dp(230)
 
         val bounds = windowManager.currentWindowMetrics.bounds
-        val sheetWidth = min(max(dp(280), bounds.width() - dp(16)), dp(410))
+        val sheetWidth = min(max(dp(280), bounds.width() - dp(12)), dp(420))
 
-        // Nền tối đặc dễ đọc (#F5141519), bo góc 24dp, viền sáng mảnh 1dp (#26FFFFFF)
+        // Nền tối đặc (#FF18191E) chuẩn Google CTS, bo góc 24dp, viền sáng mảnh 1dp (#26FFFFFF)
         val solidCard = FrameLayout(appContext).apply {
-            elevation = dpF(18f)
+            elevation = dpF(20f)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dpF(24f)
-                setColor(Color.parseColor("#F5141519"))
+                setColor(Color.parseColor("#FF18191E"))
                 setStroke(dp(1), Color.parseColor("#26FFFFFF"))
             }
         }
 
+        // Cơ chế 1: Đọc chiều cao bàn phím qua WindowInsetsCompat.Type.ime()
+        ViewCompat.setOnApplyWindowInsetsListener(solidCard) { _, insets ->
+            val imeBottom = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            insetsImeHeightPx = imeBottom
+            applyKeyboardOffset()
+            insets
+        }
+
         val content = LinearLayout(appContext).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setPadding(dp(12), dp(8), dp(12), dp(12))
         }
 
-        // === Header ===
-        val header = LinearLayout(appContext).apply {
+        // Thanh kéo ngang mảnh (drag handle) chính giữa mép trên
+        val handleBar = View(appContext).apply {
+            background = roundedBg("#55FFFFFF", 999f)
+        }
+        content.addView(
+            handleBar,
+            LinearLayout.LayoutParams(dp(36), dp(4)).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+                bottomMargin = dp(8)
+            }
+        )
+
+        // === Hàng nhập câu hỏi kiểu Google CTS gốc ngay trên đầu ===
+        val inputCapsule = LinearLayout(appContext).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(5), dp(6), dp(5))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(999f)
+                setColor(Color.parseColor("#24262E"))
+                setStroke(dp(1), Color.parseColor("#26FFFFFF"))
+            }
         }
-        val title = TextView(appContext).apply {
-            text = "✨ Khoanh AI"
-            isSingleLine = true
-            setTextColor(Color.parseColor("#F8FAFC"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+
+        val sparkIcon = TextView(appContext).apply {
+            text = "✦"
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#60A5FA"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
             setTypeface(typeface, Typeface.BOLD)
         }
-        val newChatBtn = createGlassChip("Chat mới", "#33FBBF24", "#FEF08A") {
-            historyStore.clearHistory()
-            lastModelReply = ""
-            renderHistory(historyStore.loadHistory())
-            Toast.makeText(appContext, "Đã tạo cuộc trò chuyện mới", Toast.LENGTH_SHORT).show()
-        }
-        val copyBtn = createGlassChip("Copy", "#3322D3EE", "#BAE6FD") {
-            if (lastModelReply.isNotBlank()) {
-                copyToClipboard("QuickScreenTrans-AI", lastModelReply, "Đã copy câu trả lời AI")
-            } else {
-                Toast.makeText(appContext, "Chưa có câu trả lời để copy.", Toast.LENGTH_SHORT).show()
-            }
-        }
-        val closeBtn = createGlassChip("✕", "#4D475569", "#F8FAFC") {
-            closeAllInternal(notifyClosed = true)
-        }
-
-        header.addView(
-            title,
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        )
-        header.addView(
-            newChatBtn,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)).apply {
-                marginEnd = dp(6)
-            }
-        )
-        header.addView(
-            copyBtn,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)).apply {
-                marginEnd = dp(6)
-            }
-        )
-        header.addView(
-            closeBtn,
-            LinearLayout.LayoutParams(dp(34), dp(30))
-        )
-
-        // === Preview thumbnail + 3 nút hỏi nhanh ===
-        val preview = LinearLayout(appContext).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(8), 0, dp(8))
-        }
-        previewRow = preview
 
         val thumbImg = ImageView(appContext).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
             setImageBitmap(thumbnailBitmap)
-            background = roundedBg("#22FFFFFF", 10f)
+            background = roundedBg("#22FFFFFF", 8f)
             clipToOutline = true
         }
         thumbnailView = thumbImg
 
-        val quickScroll = HorizontalScrollView(appContext).apply {
-            isHorizontalScrollBarEnabled = false
-            overScrollMode = View.OVER_SCROLL_NEVER
-            isFillViewport = false
-        }
-        val quickRow = LinearLayout(appContext).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val chipExplain = createGlassChip("Giải thích", "#2E38BDF8", "#E0F2FE") {
-            submitQuestion("Hãy giải thích ngắn gọn và rõ ràng nội dung trong vùng ảnh này.")
-        }
-        val chipSummary = createGlassChip("Tóm tắt", "#2E34D399", "#D1FAE5") {
-            submitQuestion("Hãy tóm tắt các ý chính quan trọng nhất trong vùng ảnh này.")
-        }
-        val chipTranslate = createGlassChip("Dịch & phân tích", "#2EA78BFA", "#EDE9FE") {
-            submitQuestion("Hãy dịch toàn bộ chữ trong vùng ảnh sang tiếng Việt và phân tích ý nghĩa/lưu ý quan trọng (giá, size, thuật ngữ nếu có).")
-        }
-        quickRow.addView(chipExplain, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)).apply { marginEnd = dp(6) })
-        quickRow.addView(chipSummary, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)).apply { marginEnd = dp(6) })
-        quickRow.addView(chipTranslate, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)))
-        quickScroll.addView(
-            quickRow,
-            ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-        )
-
-        preview.addView(
-            thumbImg,
-            LinearLayout.LayoutParams(dp(48), dp(48)).apply { marginEnd = dp(8) }
-        )
-        preview.addView(
-            quickScroll,
-            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        )
-
-        // === Lịch sử hội thoại bền vững ===
-        val scrollView = object : ScrollView(appContext) {
-            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                val maxHSpec = MeasureSpec.makeMeasureSpec(dp(220), MeasureSpec.AT_MOST)
-                super.onMeasure(widthMeasureSpec, maxHSpec)
-            }
-        }.apply {
-            isVerticalScrollBarEnabled = true
-        }
-        messagesScroll = scrollView
-
-        val msgList = LinearLayout(appContext).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(2), dp(6), dp(2), dp(6))
-        }
-        messagesContainer = msgList
-        scrollView.addView(
-            msgList,
-            ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-        )
-
-        // === Thanh nhập câu hỏi tiếp ===
-        val inputRow = LinearLayout(appContext).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(8), 0, 0)
-        }
         val edit = EditText(appContext).apply {
-            hint = "Hỏi tiếp Gemini..."
-            setHintTextColor(Color.parseColor("#94A3B8"))
-            setTextColor(Color.parseColor("#F8FAFC"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            maxLines = 3
+            hint = "Hỏi về ảnh này..."
+            setHintTextColor(Color.parseColor("#9CA3AF"))
+            setTextColor(Color.parseColor("#FFFFFF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            maxLines = 2
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
             imeOptions = EditorInfo.IME_ACTION_SEND
-            setPadding(dp(12), dp(8), dp(12), dp(8))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dpF(16f)
-                setColor(Color.parseColor("#2AFFFFFF"))
-                setStroke(dp(1), Color.parseColor("#38FFFFFF"))
-            }
+            background = null
+            setPadding(dp(8), dp(4), dp(6), dp(4))
             setOnEditorActionListener { _, actionId, _ ->
                 if (actionId == EditorInfo.IME_ACTION_SEND) {
                     val q = text?.toString()?.trim().orEmpty()
@@ -492,23 +604,26 @@ class CircleToAskOverlayController(
                     false
                 }
             }
+            setOnFocusChangeListener { _, hasFocus ->
+                if (hasFocus) {
+                    mainHandler.removeCallbacks(imeCheckRunnable1)
+                    mainHandler.removeCallbacks(imeCheckRunnable2)
+                    mainHandler.postDelayed(imeCheckRunnable1, 180L)
+                    mainHandler.postDelayed(imeCheckRunnable2, 380L)
+                }
+            }
         }
         inputField = edit
-
-        loadingSpinner = ProgressBar(appContext, null, android.R.attr.progressBarStyleSmall).apply {
-            isIndeterminate = true
-            visibility = View.GONE
-        }
 
         val btnSend = TextView(appContext).apply {
             text = "Gửi"
             isSingleLine = true
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#04101E"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dp(14), 0, dp(14), 0)
-            background = roundedBg("#E638BDF8", 999f)
+            setPadding(dp(12), 0, dp(12), 0)
+            background = roundedBg("#E660A5FA", 999f)
             attachSpringPress(this)
             setOnClickListener {
                 val q = edit.text?.toString()?.trim().orEmpty()
@@ -521,18 +636,108 @@ class CircleToAskOverlayController(
         }
         sendBtn = btnSend
 
-        inputRow.addView(edit, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
-        inputRow.addView(loadingSpinner, LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(6) })
-        inputRow.addView(btnSend, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)))
+        inputCapsule.addView(sparkIcon, LinearLayout.LayoutParams(dp(24), dp(24)).apply { marginEnd = dp(4) })
+        inputCapsule.addView(thumbImg, LinearLayout.LayoutParams(dp(34), dp(34)).apply { marginEnd = dp(4) })
+        inputCapsule.addView(edit, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        inputCapsule.addView(btnSend, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(32)))
 
-        // Lắp ráp layout + vạch chia kính mảnh #28FFFFFF
-        content.addView(header, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        content.addView(inputCapsule, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        // === Hàng nút thao tác cuộn ngang: Giải thích | Tóm tắt | Dịch & phân tích | Chat mới | Copy | X ===
+        val actionScroll = HorizontalScrollView(appContext).apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+            isFillViewport = false
+            setPadding(0, dp(8), 0, dp(8))
+        }
+        val actionRow = LinearLayout(appContext).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val chipExplain = createCtsChip("Giải thích", "#2438BDF8", "#E0F2FE") {
+            submitQuestion("Hãy giải thích ngắn gọn và rõ ràng nội dung trong vùng ảnh này.")
+        }
+        val chipSummary = createCtsChip("Tóm tắt", "#2434D399", "#D1FAE5") {
+            submitQuestion("Hãy tóm tắt các ý chính quan trọng nhất trong vùng ảnh này.")
+        }
+        val chipTranslate = createCtsChip("Dịch & phân tích", "#24A78BFA", "#EDE9FE") {
+            submitQuestion("Hãy dịch toàn bộ chữ trong vùng ảnh sang tiếng Việt và phân tích ý nghĩa/lưu ý quan trọng (giá, size, thuật ngữ nếu có).")
+        }
+        val chipNewChat = createCtsChip("Chat mới", "#24FBBF24", "#FEF08A") {
+            historyStore.clearHistory()
+            lastModelReply = ""
+            renderHistory(historyStore.loadHistory())
+            Toast.makeText(appContext, "Đã tạo cuộc trò chuyện mới", Toast.LENGTH_SHORT).show()
+        }
+        val chipCopy = createCtsChip("Copy", "#2422D3EE", "#BAE6FD") {
+            if (lastModelReply.isNotBlank()) {
+                copyToClipboard("QuickScreenTrans-AI", lastModelReply, "Đã copy câu trả lời AI")
+            } else {
+                Toast.makeText(appContext, "Chưa có câu trả lời để copy.", Toast.LENGTH_SHORT).show()
+            }
+        }
+        val chipClose = createCtsChip("✕", "#38475569", "#F4F4F5") {
+            closeAllInternal(notifyClosed = true)
+        }
+
+        actionRow.addView(chipExplain, chipParams(6))
+        actionRow.addView(chipSummary, chipParams(6))
+        actionRow.addView(chipTranslate, chipParams(6))
+        actionRow.addView(chipNewChat, chipParams(6))
+        actionRow.addView(chipCopy, chipParams(6))
+        actionRow.addView(chipClose, chipParams(0))
+        actionScroll.addView(
+            actionRow,
+            ViewGroup.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        content.addView(actionScroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+
+        // === Tiêu đề ✦ AI Overview ===
+        val overviewHeader = LinearLayout(appContext).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), dp(2), dp(2), dp(6))
+        }
+        val overviewTitle = TextView(appContext).apply {
+            text = "✦ AI Overview"
+            isSingleLine = true
+            setTextColor(Color.parseColor("#93C5FD"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(typeface, Typeface.BOLD)
+        }
+        loadingSpinner = ProgressBar(appContext, null, android.R.attr.progressBarStyleSmall).apply {
+            isIndeterminate = true
+            visibility = View.GONE
+        }
+        overviewHeader.addView(overviewTitle, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        overviewHeader.addView(loadingSpinner, LinearLayout.LayoutParams(dp(16), dp(16)))
+        content.addView(overviewHeader, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         content.addView(createHairlineDivider())
-        content.addView(preview, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        content.addView(createHairlineDivider())
+
+        // === Khu vực nội dung đa lượt bền vững (tự thu maxHeight khi bàn phím mở) ===
+        val scrollView = object : ScrollView(appContext) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val maxHSpec = MeasureSpec.makeMeasureSpec(maxScrollHeightPx, MeasureSpec.AT_MOST)
+                super.onMeasure(widthMeasureSpec, maxHSpec)
+            }
+        }.apply {
+            isVerticalScrollBarEnabled = true
+        }
+        messagesScroll = scrollView
+
+        val msgList = LinearLayout(appContext).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(2), dp(8), dp(2), dp(4))
+        }
+        messagesContainer = msgList
+        scrollView.addView(
+            msgList,
+            ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
         content.addView(scrollView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
-        content.addView(createHairlineDivider())
-        content.addView(inputRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
         solidCard.addView(
             content,
@@ -557,12 +762,35 @@ class CircleToAskOverlayController(
         runCatching {
             windowManager.addView(solidCard, params)
             sheetRoot = solidCard
+            sheetLayoutParams = params
             val history = historyStore.loadHistory()
             lastModelReply = history.lastOrNull { it.role == "model" }?.text.orEmpty()
             renderHistory(history)
+            a11yImeHeightPx = queryImeHeightPx()
+            applyKeyboardOffset()
         }.onFailure { err ->
-            Log.e(TAG, "Lỗi mở Mini Bottom Sheet Khoanh AI", err)
+            Log.e(TAG, "Lỗi mở CTS Bottom Sheet Khoanh AI", err)
             closeAllInternal(notifyClosed = true)
+        }
+    }
+
+    private fun applyKeyboardOffset() {
+        val root = sheetRoot ?: return
+        val params = sheetLayoutParams ?: return
+        val targetIme = max(insetsImeHeightPx, a11yImeHeightPx)
+        if (targetIme == currentAppliedImePx) return
+        currentAppliedImePx = targetIme
+
+        params.y = if (targetIme > 0) targetIme + dp(8) else dp(12)
+        maxScrollHeightPx = if (targetIme > 0) dp(120) else dp(230)
+        messagesScroll?.requestLayout()
+
+        runCatching {
+            if (root.isAttachedToWindow || root.parent != null) {
+                windowManager.updateViewLayout(root, params)
+            }
+        }.onFailure { err ->
+            Log.e(TAG, "Lỗi đẩy khung Khoanh AI lên trên bàn phím", err)
         }
     }
 
@@ -577,7 +805,6 @@ class CircleToAskOverlayController(
         inputField?.setText("")
         setSendingUi(true)
 
-        // Hiện ngay tin nhắn user tạm thời + cuộn xuống
         appendBubble("user", clean, hasImage = !cropToSend.isNullOrBlank())
         scrollMessagesToBottom()
 
@@ -614,9 +841,9 @@ class CircleToAskOverlayController(
         list.removeAllViews()
         if (turns.isEmpty()) {
             val emptyHint = TextView(appContext).apply {
-                text = "Chọn nút hỏi nhanh hoặc gõ câu hỏi bên dưới. Mọi câu hỏi sau sẽ tự nhớ ngữ cảnh cuộc trò chuyện này."
+                text = "Chọn gợi ý hoặc gõ câu hỏi về ảnh. Cuộc trò chuyện sẽ tự động ghi nhớ ngữ cảnh cũ."
                 setTextColor(Color.parseColor("#CBD5E1"))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
                 setPadding(dp(8), dp(12), dp(8), dp(12))
                 gravity = Gravity.CENTER
             }
@@ -647,9 +874,9 @@ class CircleToAskOverlayController(
             }
             setTextColor(Color.parseColor(if (isModel) "#F4F4F5" else "#FFFFFF"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setLineSpacing(0f, 1.22f)
+            setLineSpacing(0f, 1.24f)
             setPadding(dp(12), dp(8), dp(12), dp(8))
-            maxWidth = dp(318)
+            maxWidth = dp(330)
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dpF(14f)
@@ -685,18 +912,6 @@ class CircleToAskOverlayController(
         }
     }
 
-    private fun createHairlineDivider(): View = View(appContext).apply {
-        setBackgroundColor(Color.parseColor("#28FFFFFF"))
-        layoutParams = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            dp(1)
-        )
-    }
-
-    /**
-     * Render Markdown cơ bản sang SpannableStringBuilder (tiêu đề #, gạch đầu dòng •, **đậm**, *nghiêng*, `code`)
-     * để không bao giờ lộ ký tự thô như "* **Lidar**" trong khung trả lời Khoanh AI.
-     */
     private fun renderBasicMarkdown(raw: String): CharSequence {
         val out = SpannableStringBuilder()
         val lines = raw.replace("\r\n", "\n").split("\n")
@@ -773,7 +988,15 @@ class CircleToAskOverlayController(
         }
     }
 
-    private fun createGlassChip(
+    private fun createHairlineDivider(): View = View(appContext).apply {
+        setBackgroundColor(Color.parseColor("#28FFFFFF"))
+        layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            dp(1)
+        )
+    }
+
+    private fun createCtsChip(
         label: String,
         bgHex: String,
         textHex: String,
@@ -787,12 +1010,17 @@ class CircleToAskOverlayController(
             setTextColor(Color.parseColor(textHex))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dp(10), 0, dp(10), 0)
+            setPadding(dp(11), 0, dp(11), 0)
             background = roundedBg(bgHex, 999f)
             attachSpringPress(this)
             setOnClickListener { onClick() }
         }
     }
+
+    private fun chipParams(endDp: Int): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)).apply {
+            if (endDp > 0) marginEnd = dp(endDp)
+        }
 
     private fun attachSpringPress(view: View) {
         view.setOnTouchListener { v, event ->
@@ -816,19 +1044,26 @@ class CircleToAskOverlayController(
     }
 
     private fun closeAllInternal(notifyClosed: Boolean) {
+        mainHandler.removeCallbacks(imeCheckRunnable1)
+        mainHandler.removeCallbacks(imeCheckRunnable2)
         removeSelectionView()
         removeSheetView()
         safeRecycle(frozenBitmap)
         frozenBitmap = null
         replaceThumbnail(null)
         pendingCropBase64 = null
+        selectedRectInView = null
         isSending = false
+        insetsImeHeightPx = 0
+        a11yImeHeightPx = 0
+        currentAppliedImePx = -1
         if (notifyClosed) {
             onClosed()
         }
     }
 
     private fun removeSelectionView() {
+        selectionActionPill = null
         val v = selectionRoot ?: return
         safeRemoveView(v)
         selectionRoot = null
@@ -838,13 +1073,13 @@ class CircleToAskOverlayController(
         val v = sheetRoot ?: return
         safeRemoveView(v)
         sheetRoot = null
+        sheetLayoutParams = null
         messagesContainer = null
         messagesScroll = null
         inputField = null
         sendBtn = null
         loadingSpinner = null
         thumbnailView = null
-        previewRow = null
     }
 
     private fun replaceThumbnail(newThumb: Bitmap?) {
@@ -934,53 +1169,125 @@ class CircleToAskOverlayController(
 }
 
 /**
- * View tương tác cho phép khoanh tròn tự do (lasso) hoặc kéo khung chữ nhật quanh vùng cần hỏi Gemini.
+ * View chọn vùng kiểu Google Circle to Search gốc:
+ * - Khoét sáng vùng chọn bằng PorterDuff.Mode.CLEAR.
+ * - Viền ánh sáng đa sắc mờ nhẹ (CTS glow) + 4 góc bo trắng hình chữ L sắc nét.
  */
 private class CircleSelectionView(
     context: Context,
-    private val onRegionPicked: (RectF, Int, Int) -> Unit
+    private val onDragStarted: () -> Unit,
+    private val onRegionLocked: (RectF, Int, Int) -> Unit
 ) : View(context) {
 
     private val scrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#66000000")
+        color = Color.parseColor("#88000000")
         style = Paint.Style.FILL
     }
-    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+    private val clearPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+        style = Paint.Style.FILL
+    }
+    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = dpF(6f)
+        alpha = 190
+    }
+    private val cornerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = dpF(4f)
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val freePathPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.parseColor("#E0F2FE")
         style = Paint.Style.STROKE
         strokeWidth = dpF(3f)
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
-    private val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#8838BDF8")
-        style = Paint.Style.STROKE
-        strokeWidth = dpF(7f)
-        strokeCap = Paint.Cap.ROUND
-        strokeJoin = Paint.Join.ROUND
-    }
-    private val rectDashPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#B0FFFFFF")
-        style = Paint.Style.STROKE
-        strokeWidth = dpF(1.5f)
-        pathEffect = DashPathEffect(floatArrayOf(dpF(8f), dpF(6f)), 0f)
-    }
 
     private val freePath = Path()
-    private val boundsRect = RectF()
+    private val currentRect = RectF()
+    private val lockedRect = RectF()
     private var isDrawing = false
     private val minSelectionPx = dpF(24f)
+    private val cornerR = dpF(14f)
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w > 0 && h > 0) {
+            glowPaint.shader = LinearGradient(
+                0f, 0f, w.toFloat(), h.toFloat(),
+                intArrayOf(
+                    Color.parseColor("#38BDF8"),
+                    Color.parseColor("#60A5FA"),
+                    Color.parseColor("#FBBF24"),
+                    Color.parseColor("#34D399")
+                ),
+                null,
+                Shader.TileMode.CLAMP
+            )
+        }
+    }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        val saveCount = canvas.saveLayer(0f, 0f, width.toFloat(), height.toFloat(), null)
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), scrimPaint)
-        if (!freePath.isEmpty) {
-            canvas.drawPath(freePath, glowPaint)
-            canvas.drawPath(freePath, strokePaint)
+
+        val displayRect = when {
+            isDrawing && currentRect.width() > 6f && currentRect.height() > 6f -> currentRect
+            !lockedRect.isEmpty -> lockedRect
+            else -> null
         }
-        if (isDrawing && boundsRect.width() > 8f && boundsRect.height() > 8f) {
-            canvas.drawRoundRect(boundsRect, dpF(12f), dpF(12f), rectDashPaint)
+
+        if (displayRect != null) {
+            canvas.drawRoundRect(displayRect, cornerR, cornerR, clearPaint)
         }
+        canvas.restoreToCount(saveCount)
+
+        if (displayRect != null) {
+            canvas.drawRoundRect(displayRect, cornerR, cornerR, glowPaint)
+            drawCtsCorners(canvas, displayRect)
+        }
+
+        if (isDrawing && !freePath.isEmpty) {
+            canvas.drawPath(freePath, freePathPaint)
+        }
+    }
+
+    private fun drawCtsCorners(canvas: Canvas, r: RectF) {
+        val arm = min(dpF(22f), min(r.width(), r.height()) * 0.28f)
+        val rad = min(cornerR, arm * 0.85f)
+        val d = rad * 2f
+
+        val p = Path()
+        // Góc trên-trái
+        p.moveTo(r.left, r.top + arm)
+        p.lineTo(r.left, r.top + rad)
+        p.arcTo(r.left, r.top, r.left + d, r.top + d, 180f, 90f, false)
+        p.lineTo(r.left + arm, r.top)
+
+        // Góc trên-phải
+        p.moveTo(r.right - arm, r.top)
+        p.lineTo(r.right - rad, r.top)
+        p.arcTo(r.right - d, r.top, r.right, r.top + d, 270f, 90f, false)
+        p.lineTo(r.right, r.top + arm)
+
+        // Góc dưới-phải
+        p.moveTo(r.right, r.bottom - arm)
+        p.lineTo(r.right, r.bottom - rad)
+        p.arcTo(r.right - d, r.bottom - d, r.right, r.bottom, 0f, 90f, false)
+        p.lineTo(r.right - arm, r.bottom)
+
+        // Góc dưới-trái
+        p.moveTo(r.left + arm, r.bottom)
+        p.lineTo(r.left + rad, r.bottom)
+        p.arcTo(r.left, r.bottom - d, r.left + d, r.bottom, 90f, 90f, false)
+        p.lineTo(r.left, r.bottom - arm)
+
+        canvas.drawPath(p, cornerPaint)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -989,34 +1296,38 @@ private class CircleSelectionView(
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 isDrawing = true
+                lockedRect.setEmpty()
                 freePath.reset()
                 freePath.moveTo(x, y)
-                boundsRect.set(x, y, x, y)
+                currentRect.set(x, y, x, y)
+                onDragStarted()
                 invalidate()
                 return true
             }
             MotionEvent.ACTION_MOVE -> {
                 freePath.lineTo(x, y)
-                boundsRect.union(x, y)
+                currentRect.union(x, y)
                 invalidate()
                 return true
             }
             MotionEvent.ACTION_UP -> {
                 isDrawing = false
-                boundsRect.union(x, y)
-                val rectCopy = RectF(boundsRect)
+                currentRect.union(x, y)
                 freePath.reset()
-                boundsRect.setEmpty()
-                invalidate()
-                if (rectCopy.width() >= minSelectionPx && rectCopy.height() >= minSelectionPx) {
-                    onRegionPicked(rectCopy, width, height)
+                if (currentRect.width() >= minSelectionPx && currentRect.height() >= minSelectionPx) {
+                    lockedRect.set(currentRect)
+                    onRegionLocked(RectF(lockedRect), width, height)
+                } else {
+                    lockedRect.setEmpty()
                 }
+                currentRect.setEmpty()
+                invalidate()
                 return true
             }
             MotionEvent.ACTION_CANCEL -> {
                 isDrawing = false
                 freePath.reset()
-                boundsRect.setEmpty()
+                currentRect.setEmpty()
                 invalidate()
                 return true
             }
