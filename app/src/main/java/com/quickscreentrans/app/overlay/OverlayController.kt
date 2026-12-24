@@ -72,8 +72,10 @@ class OverlayController(
         appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val touchSlop = ViewConfiguration.get(appContext).scaledTouchSlop
 
+    private var boxesRoot: FrameLayout? = null
     private var pillRoot: View? = null
     private var pillLayoutParams: WindowManager.LayoutParams? = null
+    private var pillHiddenForScreenshot: Boolean = false
     private val boxViews = mutableListOf<View>()
 
     private enum class PillDockState { TOP_CENTER, DOCK_RIGHT, DOCK_LEFT }
@@ -87,6 +89,16 @@ class OverlayController(
     private var modeSlidingIndicator: View? = null
     private var slideXAnim: SpringAnimation? = null
     private var slideScaleAnim: SpringAnimation? = null
+    private var lastAnimatedMode: TranslationMode? = null
+
+    private var langSegmentContainer: FrameLayout? = null
+    private var langSlidingIndicator: View? = null
+    private var btnLangZh: TextView? = null
+    private var btnLangEn: TextView? = null
+    private var langSlideXAnim: SpringAnimation? = null
+    private var langSlideScaleAnim: SpringAnimation? = null
+    private var lastAnimatedSourceLang: String? = null
+
     private var lastRenderedSignature: String = ""
 
     private var btnFast: TextView? = null
@@ -94,7 +106,6 @@ class OverlayController(
     private var btnAutoScroll: TextView? = null
     private var btnStop: TextView? = null
     private var copyBtn: TextView? = null
-    private var btnLangPair: TextView? = null
     private var statusBadge: TextView? = null
     private var loadingSpinner: ProgressBar? = null
     private var errorBanner: TextView? = null
@@ -125,17 +136,17 @@ class OverlayController(
             currentMode = mode
             ensurePillAttached()
             pillRoot?.visibility = View.VISIBLE
+            pillHiddenForScreenshot = false
             removeBoxViewsInternal()
             updateIslandVisibility()
             updateModeToggleVisuals(mode)
-            updateLangPairVisuals()
+            updateLangPairVisuals(animate = false)
             updateAutoScrollVisuals(autoScrollEnabled)
             loadingSpinner?.visibility = View.GONE
             errorBanner?.visibility = View.GONE
             statusBadge?.text = statusMessage
             copyBtn?.isEnabled = false
             copyBtn?.alpha = 0.45f
-            bringPillToFrontInternal()
         }
     }
 
@@ -154,9 +165,10 @@ class OverlayController(
             isPausedUi = false
             ensurePillAttached()
             pillRoot?.visibility = View.VISIBLE
+            pillHiddenForScreenshot = false
             updateIslandVisibility()
             updateModeToggleVisuals(mode)
-            updateLangPairVisuals()
+            updateLangPairVisuals(animate = true)
             updateAutoScrollVisuals(autoScrollEnabled)
             updateDockButtonsVisuals()
             loadingSpinner?.visibility = View.VISIBLE
@@ -165,7 +177,6 @@ class OverlayController(
             errorBanner?.text = statusMessage
             copyBtn?.isEnabled = false
             copyBtn?.alpha = 0.45f
-            bringPillToFrontInternal()
         }
     }
 
@@ -174,6 +185,7 @@ class OverlayController(
             if (!Settings.canDrawOverlays(appContext)) return@post
             ensurePillAttached()
             pillRoot?.visibility = View.VISIBLE
+            pillHiddenForScreenshot = false
 
             currentMode = result.mode
             isPausedUi = false
@@ -181,13 +193,11 @@ class OverlayController(
 
             updateIslandVisibility()
             updateModeToggleVisuals(result.mode)
-            updateLangPairVisuals()
+            updateLangPairVisuals(animate = true)
             updateAutoScrollVisuals(autoScrollEnabled)
             updateDockButtonsVisuals()
             loadingSpinner?.visibility = View.GONE
 
-            val srcName = SupportedLanguages.displayName(result.detectedSourceLang)
-            val dstName = SupportedLanguages.displayName(result.targetLang)
             val timeSec = String.format("%.1fs", result.elapsedMs / 1000.0)
             if (result.isError) {
                 statusBadge?.text = "Lỗi dịch"
@@ -195,7 +205,8 @@ class OverlayController(
                 errorBanner?.visibility = View.VISIBLE
                 removeBoxViewsInternal()
             } else {
-                statusBadge?.text = "$srcName → $dstName • $timeSec"
+                val modeTag = if (result.mode == TranslationMode.DEEP_GEMINI) "AI" else "Nhanh"
+                statusBadge?.text = "$modeTag • $timeSec"
                 errorBanner?.visibility = View.GONE
                 attachBoxViewsInternal(
                     blocks = result.blocks,
@@ -213,9 +224,6 @@ class OverlayController(
                 ).show()
             }
 
-            // Đảm bảo thanh Floating Pill luôn nằm ở lớp trên cùng (top Z-order)
-            bringPillToFrontInternal()
-
             val canCopy = lastTranslatedText.isNotBlank()
             copyBtn?.isEnabled = canCopy
             copyBtn?.alpha = if (canCopy) 1f else 0.45f
@@ -229,15 +237,40 @@ class OverlayController(
     }
 
     /**
+     * Tạm ẩn đồng thời lớp hộp chữ dịch và thanh nổi trong đúng 1 frame ngắn (~40ms)
+     * ngay trước takeScreenshot để OCR lấy sạch chữ nằm phía sau thanh dịch.
+     */
+    fun setOverlaysHiddenForScreenshot(hidden: Boolean) {
+        val action = Runnable {
+            if (hidden) {
+                boxesRoot?.visibility = View.INVISIBLE
+                val pill = pillRoot
+                if (pill != null && pill.visibility == View.VISIBLE) {
+                    pill.visibility = View.INVISIBLE
+                    pillHiddenForScreenshot = true
+                }
+            } else {
+                boxesRoot?.visibility = View.VISIBLE
+                if (pillHiddenForScreenshot) {
+                    pillRoot?.visibility = View.VISIBLE
+                    pillHiddenForScreenshot = false
+                }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            action.run()
+        } else {
+            mainHandler.post(action)
+        }
+    }
+
+    /**
      * Ẩn/hiện tức thời các hộp chữ dịch trong khoảnh khắc gọi takeScreenshot (~40-60ms)
      * mà KHÔNG xóa view hay làm trắng màn hình -> triệt tiêu hiện tượng chớp tắt khi dịch liên tục.
      */
     fun setBoxesInvisibleForScreenshot(invisible: Boolean) {
         val action = Runnable {
-            val targetVis = if (invisible) View.INVISIBLE else View.VISIBLE
-            for (v in boxViews) {
-                v.visibility = targetVis
-            }
+            boxesRoot?.visibility = if (invisible) View.INVISIBLE else View.VISIBLE
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
             action.run()
@@ -248,29 +281,13 @@ class OverlayController(
 
     fun setPillVisible(visible: Boolean) {
         mainHandler.post {
+            pillHiddenForScreenshot = false
             pillRoot?.visibility = if (visible) View.VISIBLE else View.INVISIBLE
         }
     }
 
     fun setBoxesTouchable(touchable: Boolean) {
-        mainHandler.post {
-            for (v in boxViews) {
-                val lp = v.layoutParams as? WindowManager.LayoutParams ?: continue
-                val newFlags = if (touchable) {
-                    lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-                } else {
-                    lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-                }
-                if (newFlags != lp.flags) {
-                    lp.flags = newFlags
-                    runCatching {
-                        windowManager.updateViewLayout(v, lp)
-                    }.onFailure { err ->
-                        Log.e(TAG, "Lỗi updateViewLayout box", err)
-                    }
-                }
-            }
-        }
+        // Các hộp chữ dịch nằm trong boxesRoot luôn bật FLAG_NOT_TOUCHABLE để xuyên chạm 100%
     }
 
     fun setAutoScrollState(enabled: Boolean) {
@@ -319,8 +336,20 @@ class OverlayController(
             slideScaleAnim?.cancel()
             slideXAnim = null
             slideScaleAnim = null
+            lastAnimatedMode = null
+
+            langSlideXAnim?.cancel()
+            langSlideScaleAnim?.cancel()
+            langSlideXAnim = null
+            langSlideScaleAnim = null
+            lastAnimatedSourceLang = null
+
             modeSegmentContainer = null
             modeSlidingIndicator = null
+            langSegmentContainer = null
+            langSlidingIndicator = null
+            btnLangZh = null
+            btnLangEn = null
             expandedPillContainer?.releaseBackdrop()
             val pill = pillRoot
             if (pill != null) {
@@ -328,6 +357,12 @@ class OverlayController(
                 pillRoot = null
                 pillLayoutParams = null
             }
+            val boxesLayer = boxesRoot
+            if (boxesLayer != null) {
+                safeRemoveView(boxesLayer)
+                boxesRoot = null
+            }
+            pillHiddenForScreenshot = false
             expandedPillContainer = null
             compactIslandContainer = null
             dockPauseBtn = null
@@ -340,7 +375,6 @@ class OverlayController(
             btnAutoScroll = null
             btnStop = null
             copyBtn = null
-            btnLangPair = null
             statusBadge = null
             loadingSpinner = null
             errorBanner = null
@@ -378,6 +412,34 @@ class OverlayController(
     }
 
     private fun ensurePillAttached() {
+        if (boxesRoot == null) {
+            val layer = FrameLayout(appContext).apply {
+                clipChildren = false
+                clipToPadding = false
+            }
+            val layerParams = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.MATCH_PARENT,
+                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = 0
+                y = 0
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+            runCatching {
+                windowManager.addView(layer, layerParams)
+                boxesRoot = layer
+            }.onFailure { err ->
+                Log.e(TAG, "Lỗi addView boxesRoot", err)
+            }
+        }
         if (pillRoot != null) return
 
         val screenW = windowManager.currentWindowMetrics.bounds.width()
@@ -516,20 +578,27 @@ class OverlayController(
                     animateSlidingIndicator(targetMode == TranslationMode.FAST_MLKIT, animate = true)
                 }
             }
-        )
+        ).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(999f)
+                setColor(Color.parseColor("#1EFFFFFF"))
+                setStroke(dp(1), Color.parseColor("#2EFFFFFF"))
+            }
+        }
         modeSegmentContainer = segmentContainer
 
         val slidingDrop = View(appContext).apply {
             background = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
                 intArrayOf(
-                    Color.parseColor("#45FFFFFF"),
-                    Color.parseColor("#28FFFFFF")
+                    Color.parseColor("#4CFFFFFF"),
+                    Color.parseColor("#2CFFFFFF")
                 )
             ).apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dpF(999f)
-                setStroke(dp(1), Color.parseColor("#60FFFFFF"))
+                setStroke(dp(1), Color.parseColor("#70FFFFFF"))
             }
         }
         modeSlidingIndicator = slidingDrop
@@ -552,7 +621,9 @@ class OverlayController(
             )
         )
         segmentContainer.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-            animateSlidingIndicator(currentMode == TranslationMode.FAST_MLKIT, animate = false)
+            if (slideXAnim?.isRunning != true) {
+                animateSlidingIndicator(currentMode == TranslationMode.FAST_MLKIT, animate = false)
+            }
         }
 
         row1.addView(segmentContainer, weightedButtonParams(1.96f, 3))
@@ -566,28 +637,95 @@ class OverlayController(
             setBackgroundColor(Color.parseColor("#28FFFFFF"))
         }
 
-        // Hàng 2: Nút đổi nhanh cặp ngôn ngữ + dải trạng thái mảnh đủ rộng
+        // Hàng 2: Cụm segmented Liquid Glass [Trung → Việt | Anh → Việt] + dải trạng thái mảnh
         val row2 = LinearLayout(appContext).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(8), dp(2), dp(10), dp(4))
+            setPadding(dp(6), dp(3), dp(10), dp(5))
         }
 
-        btnLangPair = TextView(appContext).apply {
-            text = langPairLabel(currentSourceLang)
-            isSingleLine = true
-            maxLines = 1
-            gravity = Gravity.CENTER
-            setTextColor(Color.parseColor("#E0F2FE"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            setTypeface(typeface, Typeface.BOLD)
-            setPadding(dp(8), 0, dp(8), 0)
-            background = roundedBg("#2EFFFFFF", 999f)
-            attachSpringPress(this)
-            setOnClickListener {
-                currentSourceLang = if (currentSourceLang == "en") "zh" else "en"
-                updateLangPairVisuals()
-                onToggleLangPair(currentSourceLang)
+        val langSegment = ModeSlideFrameLayout(
+            context = appContext,
+            touchSlop = touchSlop,
+            onSlideDrag = { rawOffsetX ->
+                val ind = langSlidingIndicator ?: return@ModeSlideFrameLayout
+                val host = langSegmentContainer ?: return@ModeSlideFrameLayout
+                val maxTx = max(0f, (host.width - ind.width).toFloat())
+                ind.translationX = (ind.translationX + rawOffsetX).coerceIn(0f, maxTx)
+            },
+            onSlideRelease = {
+                val ind = langSlidingIndicator ?: return@ModeSlideFrameLayout
+                val host = langSegmentContainer ?: return@ModeSlideFrameLayout
+                val center = ind.translationX + ind.width * 0.5f
+                val targetLang = if (center < host.width * 0.5f) "zh" else "en"
+                if (targetLang != currentSourceLang) {
+                    currentSourceLang = targetLang
+                    updateLangPairVisuals(animate = true)
+                    onToggleLangPair(targetLang)
+                } else {
+                    animateLangSlidingIndicator(targetLang == "zh", animate = true)
+                }
+            }
+        ).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(999f)
+                setColor(Color.parseColor("#1EFFFFFF"))
+                setStroke(dp(1), Color.parseColor("#2EFFFFFF"))
+            }
+        }
+        langSegmentContainer = langSegment
+
+        val langDrop = View(appContext).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(
+                    Color.parseColor("#4CFFFFFF"),
+                    Color.parseColor("#2CFFFFFF")
+                )
+            ).apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(999f)
+                setStroke(dp(1), Color.parseColor("#70FFFFFF"))
+            }
+        }
+        langSlidingIndicator = langDrop
+        langSegment.addView(
+            langDrop,
+            FrameLayout.LayoutParams(dp(86), dp(24), Gravity.START or Gravity.CENTER_VERTICAL)
+        )
+
+        btnLangZh = createLangTab("Trung → Việt") {
+            if (currentSourceLang != "zh") {
+                currentSourceLang = "zh"
+                updateLangPairVisuals(animate = true)
+                onToggleLangPair("zh")
+            }
+        }
+        btnLangEn = createLangTab("Anh → Việt") {
+            if (currentSourceLang != "en") {
+                currentSourceLang = "en"
+                updateLangPairVisuals(animate = true)
+                onToggleLangPair("en")
+            }
+        }
+
+        val langTabsRow = LinearLayout(appContext).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        langTabsRow.addView(btnLangZh, LinearLayout.LayoutParams(0, dp(26), 1.08f))
+        langTabsRow.addView(btnLangEn, LinearLayout.LayoutParams(0, dp(26), 0.92f))
+        langSegment.addView(
+            langTabsRow,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        langSegment.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            if (langSlideXAnim?.isRunning != true) {
+                animateLangSlidingIndicator(currentSourceLang != "en", animate = false)
             }
         }
 
@@ -608,7 +746,7 @@ class OverlayController(
             ellipsize = TextUtils.TruncateAt.END
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
             setTextColor(Color.parseColor("#E2E8F0"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
         }
 
         statusGroup.addView(
@@ -624,19 +762,16 @@ class OverlayController(
         )
 
         row2.addView(
-            btnLangPair,
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                dp(24)
-            )
+            langSegment,
+            LinearLayout.LayoutParams(0, dp(26), 1.85f)
         )
         row2.addView(
             statusGroup,
             LinearLayout.LayoutParams(
                 0,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                1f
-            ).apply { marginStart = dp(8) }
+                1.0f
+            ).apply { marginStart = dp(6) }
         )
 
         twoRowContent.addView(
@@ -652,7 +787,7 @@ class OverlayController(
         )
         twoRowContent.addView(
             row2,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(30))
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(34))
         )
 
         expandedGlass.addView(
@@ -794,7 +929,7 @@ class OverlayController(
             pillRoot = topColumn
             pillLayoutParams = params
             updateIslandVisibility()
-            updateLangPairVisuals()
+            updateLangPairVisuals(animate = false)
         }.onFailure { err ->
             Toast.makeText(
                 appContext,
@@ -843,18 +978,20 @@ class OverlayController(
         }
     }
 
-    private fun bringPillToFrontInternal() {
-        val pill = pillRoot ?: return
-        val params = pillLayoutParams ?: return
-        try {
-            if (pill.isAttachedToWindow || pill.parent != null) {
-                windowManager.removeViewImmediate(pill)
-            }
-            windowManager.addView(pill, params)
-        } catch (err: Throwable) {
-            Log.e(TAG, "Lỗi bringPillToFrontInternal", err)
-        }
-    }
+    private data class PlannedBox(
+        val text: String,
+        val origLeft: Float,
+        val origTop: Float,
+        val origRight: Float,
+        val origBottom: Float,
+        var left: Float,
+        var top: Float,
+        var right: Float,
+        var bottom: Float,
+        val textSizePx: Float,
+        val isDarkBackground: Boolean,
+        val isWrapped: Boolean
+    )
 
     private fun attachBoxViewsInternal(
         blocks: List<TranslatedBlock>,
@@ -862,6 +999,7 @@ class OverlayController(
         srcHeight: Int,
         excludeBottomScreenPx: Int? = null
     ) {
+        val root = boxesRoot ?: return
         if (blocks.isEmpty()) {
             removeBoxViewsInternal()
             return
@@ -872,7 +1010,7 @@ class OverlayController(
             "${it.translatedText.trim()}@${it.boundingBox.left / 16},${it.boundingBox.top / 16}"
         }
         if (newSignature == lastRenderedSignature && boxViews.isNotEmpty()) {
-            setBoxesInvisibleForScreenshot(false)
+            root.visibility = View.VISIBLE
             return
         }
 
@@ -884,202 +1022,265 @@ class OverlayController(
         val screenH = bounds.height()
         if (screenW <= 0 || screenH <= 0) return
 
+        val rootLoc = IntArray(2)
+        root.getLocationOnScreen(rootLoc)
+        val offsetX = rootLoc[0].toFloat()
+        val offsetY = rootLoc[1].toFloat()
+
         val scaleX = if (srcWidth > 0) screenW.toFloat() / srcWidth.toFloat() else 1f
         val scaleY = if (srcHeight > 0) screenH.toFloat() / srcHeight.toFloat() else 1f
-        val topExclusion = getTopExclusionPx().toFloat()
-        val margin = dpF(2f)
-        val boxPadH = dpF(3f)
-        val boxPadV = dpF(2f)
-        val minBoxW = dpF(22f)
-        val minBoxH = dpF(16f)
-        val maxBottomPx = if (excludeBottomScreenPx != null && excludeBottomScreenPx > topExclusion) {
-            excludeBottomScreenPx.toFloat()
+        val statusBarPx = getStatusBarHeightPx().toFloat()
+        val screenMargin = dpF(6f)
+        val boxPadH = dpF(4f)
+        val boxPadV = dpF(2.5f)
+        val gapH = dpF(4f)
+        val gapV = dpF(2f)
+        val minBoxW = dpF(28f)
+        val minBoxH = dpF(18f)
+        val minTop = statusBarPx + dpF(2f)
+        val maxBottomPx = if (excludeBottomScreenPx != null && excludeBottomScreenPx > minTop) {
+            excludeBottomScreenPx.toFloat() - dpF(2f)
         } else {
-            screenH - margin
+            screenH - screenMargin
         }
 
-        for (block in blocks) {
-            val text = block.translatedText.trim()
-            if (text.isEmpty()) continue
+        val minSingleLinePx = spF(10.5f)
+        val minWrapPx = spF(10.0f)
+        val maxTextPx = spF(15.5f)
+        val measurePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+        }
+
+        // Lọc và sắp xếp trên xuống dưới, trái sang phải (cho phép chữ phía sau thanh nổi được dịch!)
+        data class RawRect(
+            val text: String,
+            val left: Float,
+            val top: Float,
+            val right: Float,
+            val bottom: Float,
+            val isDarkBackground: Boolean
+        )
+
+        val candidates = blocks.mapNotNull { block ->
+            val cleanText = block.translatedText.replace(Regex("\\s*\\n+\\s*"), " ").trim()
+            if (cleanText.isEmpty()) return@mapNotNull null
 
             val origTop = block.boundingBox.top * scaleY
             val origBottom = block.boundingBox.bottom * scaleY
-
-            // Tuyệt đối không vẽ hộp chữ nào xâm phạm vùng StatusBar + Floating Pill hoặc bàn phím ảo (IME)
-            if (origBottom <= topExclusion + minBoxH * 0.5f || origTop < topExclusion) {
-                continue
+            if (origBottom <= statusBarPx + dpF(4f) || origTop < statusBarPx * 0.75f) {
+                return@mapNotNull null
             }
             if (excludeBottomScreenPx != null &&
                 (origBottom > excludeBottomScreenPx || origTop >= excludeBottomScreenPx)
             ) {
-                continue
+                return@mapNotNull null
             }
 
-            var left = block.boundingBox.left * scaleX - boxPadH
-            var top = origTop - boxPadV
-            var right = block.boundingBox.right * scaleX + boxPadH
-            var bottom = origBottom + boxPadV
+            val left = (block.boundingBox.left * scaleX).coerceIn(screenMargin, max(screenMargin, screenW - screenMargin - minBoxW))
+            val right = (block.boundingBox.right * scaleX).coerceIn(left + minBoxW * 0.5f, screenW - screenMargin)
+            val top = origTop.coerceIn(minTop, max(minTop, maxBottomPx - minBoxH))
+            val bottom = origBottom.coerceIn(top + minBoxH * 0.5f, maxBottomPx)
 
-            if (right - left < minBoxW) {
-                val cx = (left + right) * 0.5f
-                left = cx - minBoxW * 0.5f
-                right = cx + minBoxW * 0.5f
+            RawRect(cleanText, left, top, right, bottom, block.isDarkBackground)
+        }.sortedWith(compareBy<RawRect> { it.top }.thenBy { it.left })
+
+        val planned = mutableListOf<PlannedBox>()
+
+        for (i in candidates.indices) {
+            val c = candidates[i]
+            val origW = max(minBoxW, c.right - c.left)
+            val origH = max(minBoxH, c.bottom - c.top)
+
+            // Xác định vùng ngang cho phép mở rộng không va chạm với ô cùng hàng
+            var minLeftAllowed = screenMargin
+            var maxRightAllowed = screenW - screenMargin
+
+            // Không đè sang ô đã đặt ở bên trái cùng hàng
+            for (p in planned) {
+                val vOverlap = min(p.bottom, c.bottom) - max(p.top, c.top)
+                val minH = max(1f, min(p.bottom - p.top, origH))
+                if (vOverlap > minH * 0.35f && p.right <= c.left + dpF(8f)) {
+                    minLeftAllowed = max(minLeftAllowed, p.right + gapH)
+                }
             }
-            if (bottom - top < minBoxH) {
-                val cy = (top + bottom) * 0.5f
-                top = cy - minBoxH * 0.5f
-                bottom = cy + minBoxH * 0.5f
+            // Không đè sang ô gốc chưa đặt ở bên phải cùng hàng
+            for (j in i + 1 until candidates.size) {
+                val n = candidates[j]
+                val vOverlap = min(n.bottom, c.bottom) - max(n.top, c.top)
+                val minH = max(1f, min(n.bottom - n.top, origH))
+                if (vOverlap > minH * 0.35f && n.left >= c.right - dpF(8f)) {
+                    maxRightAllowed = min(maxRightAllowed, n.left - gapH)
+                }
             }
 
-            val minTop = topExclusion + margin
-            val safeMaxBottom = max(minTop + minBoxH, maxBottomPx)
-            left = left.coerceIn(margin, max(margin, screenW - margin - minBoxW))
-            top = top.coerceIn(minTop, max(minTop, safeMaxBottom - minBoxH))
-            right = right.coerceIn(left + minBoxW, screenW - margin)
-            bottom = bottom.coerceIn(top + minBoxH, safeMaxBottom)
+            if (maxRightAllowed < minLeftAllowed + minBoxW) {
+                minLeftAllowed = screenMargin
+                maxRightAllowed = max(minLeftAllowed + minBoxW, screenW - screenMargin)
+            }
 
-            // Khóa chặt kích thước khung overlay theo boundingBox gốc (+ padding nhỏ 2–3dp)
-            val boxW = max(minBoxW.toInt(), (right - left).toInt())
-            val boxH = max(minBoxH.toInt(), (bottom - top).toInt())
-            val finalH = min(boxH, (safeMaxBottom - top).toInt().coerceAtLeast(minBoxH.toInt()))
+            val availableW = max(origW + boxPadH * 2f, maxRightAllowed - minLeftAllowed)
+            val idealSizePx = min(maxTextPx, max(minSingleLinePx, origH * 0.74f))
+
+            // Tầng 1: Giữ 1 dòng ở cỡ chữ lý tưởng bằng cách mở rộng ngang thông minh
+            measurePaint.textSize = idealSizePx
+            var chosenSizePx = idealSizePx
+            var neededW = measurePaint.measureText(c.text) + boxPadH * 2f + dpF(2f)
+            var isWrapped = false
+
+            // Tầng 2: Nếu vượt quá vùng ngang khả dụng -> co nhẹ cỡ chữ tối thiểu 10.5sp để giữ 1 dòng
+            if (neededW > availableW) {
+                var size = idealSizePx
+                var fitSingleLine = false
+                while (size > minSingleLinePx) {
+                    size = max(minSingleLinePx, size - spF(0.5f))
+                    measurePaint.textSize = size
+                    val w = measurePaint.measureText(c.text) + boxPadH * 2f + dpF(2f)
+                    if (w <= availableW) {
+                        chosenSizePx = size
+                        neededW = w
+                        fitSingleLine = true
+                        break
+                    }
+                }
+                if (!fitSingleLine) {
+                    isWrapped = true
+                    chosenSizePx = minSingleLinePx
+                }
+            }
+
+            var finalLeft: Float
+            var finalRight: Float
+            var finalTop = c.top - boxPadV
+            var finalBottom: Float
+
+            if (!isWrapped) {
+                val targetW = max(origW + boxPadH * 2f, min(neededW, availableW))
+                finalLeft = c.left - boxPadH
+                finalRight = finalLeft + targetW
+                if (finalRight > maxRightAllowed) {
+                    finalRight = maxRightAllowed
+                    finalLeft = max(minLeftAllowed, finalRight - targetW)
+                }
+                if (finalLeft < minLeftAllowed) {
+                    finalLeft = minLeftAllowed
+                    finalRight = min(maxRightAllowed, finalLeft + targetW)
+                }
+                val boxH = max(minBoxH, max(origH + boxPadV * 2f, chosenSizePx * 1.32f + boxPadV * 2f))
+                finalBottom = finalTop + boxH
+            } else {
+                // Tầng 3: Xuống dòng đầy đủ trong hộp (TUYỆT ĐỐI KHÔNG cắt "...") và tăng opacity nền
+                finalLeft = min(max(minLeftAllowed, c.left - boxPadH), max(minLeftAllowed, maxRightAllowed - minBoxW))
+                finalRight = min(maxRightAllowed, max(finalLeft + minBoxW, finalLeft + availableW))
+                if (finalRight - finalLeft < min(availableW, screenW - screenMargin * 2f) && c.left > minLeftAllowed) {
+                    finalLeft = minLeftAllowed
+                    finalRight = maxRightAllowed
+                }
+                val innerW = max(dp(20), (finalRight - finalLeft - boxPadH * 2f).toInt())
+                var wrapSize = minSingleLinePx
+                measurePaint.textSize = wrapSize
+                var wrapLayout = StaticLayout.Builder
+                    .obtain(c.text, 0, c.text.length, measurePaint, innerW)
+                    .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                    .setLineSpacing(0f, 1.04f)
+                    .setIncludePad(false)
+                    .build()
+                if (wrapLayout.lineCount > 3 && wrapSize > minWrapPx) {
+                    wrapSize = minWrapPx
+                    measurePaint.textSize = wrapSize
+                    wrapLayout = StaticLayout.Builder
+                        .obtain(c.text, 0, c.text.length, measurePaint, innerW)
+                        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+                        .setLineSpacing(0f, 1.04f)
+                        .setIncludePad(false)
+                        .build()
+                }
+                chosenSizePx = wrapSize
+                val boxH = max(origH + boxPadV * 2f, wrapLayout.height + boxPadV * 2f)
+                finalBottom = finalTop + boxH
+            }
+
+            finalTop = finalTop.coerceIn(minTop, max(minTop, maxBottomPx - minBoxH))
+            if (finalBottom > maxBottomPx) {
+                val h = finalBottom - finalTop
+                finalBottom = maxBottomPx
+                finalTop = max(minTop, finalBottom - h)
+            }
+
+            planned.add(
+                PlannedBox(
+                    text = c.text,
+                    origLeft = c.left,
+                    origTop = c.top,
+                    origRight = c.right,
+                    origBottom = c.bottom,
+                    left = finalLeft,
+                    top = finalTop,
+                    right = finalRight,
+                    bottom = finalBottom,
+                    textSizePx = chosenSizePx,
+                    isDarkBackground = c.isDarkBackground,
+                    isWrapped = isWrapped
+                )
+            )
+        }
+
+        // Chống đè dọc giữa các hộp liền kề sau khi xuống dòng
+        for (i in planned.indices) {
+            val cur = planned[i]
+            val h = max(minBoxH, cur.bottom - cur.top)
+            for (k in 0 until i) {
+                val prev = planned[k]
+                val hOverlap = min(cur.right, prev.right) - max(cur.left, prev.left)
+                if (hOverlap > dpF(4f) && cur.top < prev.bottom + gapV && cur.bottom > prev.top) {
+                    val shiftedTop = prev.bottom + gapV
+                    if (shiftedTop + h <= maxBottomPx) {
+                        cur.top = shiftedTop
+                        cur.bottom = shiftedTop + h
+                    }
+                }
+            }
+        }
+
+        root.visibility = View.VISIBLE
+        for (box in planned) {
+            val boxW = max(minBoxW.toInt(), (box.right - box.left).toInt())
+            val boxH = max(minBoxH.toInt(), (box.bottom - box.top).toInt())
             val innerW = max(1, (boxW - boxPadH * 2f).toInt())
-            val innerH = max(1f, finalH - boxPadV * 2f)
 
             val boxView = AutoFitBoxView(
                 context = appContext,
-                text = text,
-                isDarkBackground = block.isDarkBackground,
+                text = box.text,
+                isDarkBackground = box.isDarkBackground,
+                isWrapped = box.isWrapped,
                 innerWidth = innerW,
-                targetInnerHeight = innerH,
+                textSizePx = box.textSizePx,
                 padH = boxPadH,
                 padV = boxPadV
             )
 
-            // Chạm thường (< 500ms) hoặc kéo cuộn: chuyển tiếp xuyên thẳng xuống app bên dưới.
-            // Chỉ khi NHẤN GIỮ đủ 500ms mới rung phản hồi nhẹ và copy bản dịch vào Clipboard.
-            var downRawX = 0f
-            var downRawY = 0f
-            var lastRawX = 0f
-            var lastRawY = 0f
-            var downTimeMs = 0L
-            var longPressFired = false
-            var movedBeyondSlop = false
-
-            val longPressRunnable = Runnable {
-                try {
-                    if (!movedBeyondSlop && boxView.isAttachedToWindow) {
-                        longPressFired = true
-                        try {
-                            boxView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                        } catch (hErr: Throwable) {
-                            Log.w(TAG, "Bỏ qua lỗi HapticFeedback", hErr)
-                        }
-                        copyToClipboard(
-                            label = "QuickScreenTrans-VI",
-                            content = block.translatedText,
-                            toastMsg = "Đã copy: ${previewSnippet(block.translatedText)}"
-                        )
-                    }
-                } catch (err: Throwable) {
-                    Log.e(TAG, "Lỗi trong longPressRunnable", err)
-                }
-            }
-
-            // Hủy callback ngay khi view bị gỡ khỏi WindowManager để tránh đụng view đã chết
-            boxView.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
-                override fun onViewAttachedToWindow(v: View) = Unit
-                override fun onViewDetachedFromWindow(v: View) {
-                    mainHandler.removeCallbacks(longPressRunnable)
-                }
-            })
-
-            boxView.setOnTouchListener { v, event ->
-                try {
-                    when (event.actionMasked) {
-                        MotionEvent.ACTION_DOWN -> {
-                            downRawX = event.rawX
-                            downRawY = event.rawY
-                            lastRawX = event.rawX
-                            lastRawY = event.rawY
-                            downTimeMs = event.downTime
-                            longPressFired = false
-                            movedBeyondSlop = false
-                            mainHandler.removeCallbacks(longPressRunnable)
-                            mainHandler.postDelayed(longPressRunnable, LONG_PRESS_COPY_MS)
-                            true
-                        }
-                        MotionEvent.ACTION_MOVE -> {
-                            lastRawX = event.rawX
-                            lastRawY = event.rawY
-                            val dist = kotlin.math.hypot(
-                                (lastRawX - downRawX).toDouble(),
-                                (lastRawY - downRawY).toDouble()
-                            )
-                            if (dist > touchSlop) {
-                                movedBeyondSlop = true
-                                mainHandler.removeCallbacks(longPressRunnable)
-                            }
-                            true
-                        }
-                        MotionEvent.ACTION_UP -> {
-                            mainHandler.removeCallbacks(longPressRunnable)
-                            lastRawX = event.rawX
-                            lastRawY = event.rawY
-                            val elapsed = (event.eventTime - downTimeMs).coerceAtLeast(40L)
-                            if (!longPressFired) {
-                                onPassThroughGesture(downRawX, downRawY, lastRawX, lastRawY, elapsed)
-                            } else {
-                                v.performClick()
-                            }
-                            true
-                        }
-                        MotionEvent.ACTION_CANCEL -> {
-                            mainHandler.removeCallbacks(longPressRunnable)
-                            true
-                        }
-                        else -> false
-                    }
-                } catch (err: Throwable) {
-                    mainHandler.removeCallbacks(longPressRunnable)
-                    Log.e(TAG, "Lỗi trong onTouchListener box overlay", err)
-                    false
-                }
-            }
-
-            val params = baseOverlayLayoutParams(
-                width = boxW,
-                height = finalH,
-                gravity = Gravity.TOP or Gravity.START,
-                x = left.toInt(),
-                y = top.toInt()
-            ).apply {
-                // Để các hộp chữ dịch hoàn toàn xuyên chạm (pass-through) xuống Taobao / app bên dưới
-                flags = flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+            val lp = FrameLayout.LayoutParams(boxW, boxH).apply {
+                gravity = Gravity.TOP or Gravity.START
+                leftMargin = (box.left - offsetX).toInt()
+                topMargin = (box.top - offsetY).toInt()
             }
 
             boxView.alpha = 0f
-            runCatching {
-                windowManager.addView(boxView, params)
-                newBoxViews.add(boxView)
-                boxView.animate().alpha(1f).setDuration(110L).start()
-            }.onFailure { err ->
-                Log.e(TAG, "Lỗi addView box overlay", err)
-            }
+            root.addView(boxView, lp)
+            newBoxViews.add(boxView)
+            boxView.animate().alpha(1f).setDuration(110L).start()
         }
 
-        // Swap mượt: thêm toàn bộ box mới trước rồi mới gỡ box cũ để không có khoảng trống trắng
+        // Swap mượt: xóa view cũ sau khi đã thêm view mới vào cùng boxesRoot (0 WindowManager IPC!)
+        for (old in oldBoxViews) {
+            root.removeView(old)
+        }
         boxViews.clear()
         boxViews.addAll(newBoxViews)
         lastRenderedSignature = newSignature
-        for (old in oldBoxViews) {
-            safeRemoveView(old)
-        }
     }
 
     private fun removeBoxViewsInternal() {
-        for (v in boxViews) {
-            safeRemoveView(v)
-        }
+        boxesRoot?.removeAllViews()
         boxViews.clear()
         lastRenderedSignature = ""
     }
@@ -1170,11 +1371,88 @@ class OverlayController(
         }
     }
 
-    private fun langPairLabel(sourceLang: String): String =
-        if (sourceLang == "en") "Anh → Việt ⇄" else "Trung → Việt ⇄"
+    private fun createLangTab(label: String, onClick: () -> Unit): TextView =
+        TextView(appContext).apply {
+            text = label
+            isSingleLine = true
+            maxLines = 1
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#A1A1AA"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(2), 0, dp(2), 0)
+            attachSpringPress(this)
+            setOnClickListener { onClick() }
+        }
 
-    private fun updateLangPairVisuals() {
-        btnLangPair?.text = langPairLabel(currentSourceLang)
+    private fun updateLangPairVisuals(animate: Boolean) {
+        val zhSelected = currentSourceLang != "en"
+        btnLangZh?.setTextColor(
+            Color.parseColor(if (zhSelected) "#FFFFFF" else "#A1A1AA")
+        )
+        btnLangEn?.setTextColor(
+            Color.parseColor(if (!zhSelected) "#FFFFFF" else "#A1A1AA")
+        )
+        val changed = lastAnimatedSourceLang != currentSourceLang
+        lastAnimatedSourceLang = currentSourceLang
+        if (animate && !changed && langSlideXAnim?.isRunning == true) return
+        animateLangSlidingIndicator(toZh = zhSelected, animate = animate && changed)
+    }
+
+    private fun animateLangSlidingIndicator(toZh: Boolean, animate: Boolean) {
+        val ind = langSlidingIndicator ?: return
+        val targetView = (if (toZh) btnLangZh else btnLangEn) ?: return
+        if (targetView.width <= 0) return
+
+        val targetX = targetView.left.toFloat()
+        val targetW = targetView.width
+        val lp = ind.layoutParams ?: return
+
+        if (!animate) {
+            langSlideXAnim?.cancel()
+            langSlideScaleAnim?.cancel()
+            lp.width = targetW
+            ind.layoutParams = lp
+            ind.translationX = targetX
+            ind.scaleX = 1f
+            return
+        }
+
+        val startW = lp.width.coerceAtLeast(1)
+        if (startW != targetW) {
+            ValueAnimator.ofInt(startW, targetW).apply {
+                duration = 200L
+                addUpdateListener { anim ->
+                    val w = anim.animatedValue as Int
+                    val curLp = ind.layoutParams ?: return@addUpdateListener
+                    if (curLp.width != w) {
+                        curLp.width = w
+                        ind.layoutParams = curLp
+                    }
+                }
+                start()
+            }
+        }
+
+        langSlideXAnim?.cancel()
+        langSlideXAnim = SpringAnimation(ind, DynamicAnimation.TRANSLATION_X, targetX).apply {
+            spring = SpringForce(targetX).apply {
+                dampingRatio = 0.62f
+                stiffness = 380f
+            }
+            start()
+        }
+
+        langSlideScaleAnim?.cancel()
+        ind.animate().scaleX(1.12f).setDuration(65L).withEndAction {
+            langSlideScaleAnim = SpringAnimation(ind, DynamicAnimation.SCALE_X, 1f).apply {
+                spring = SpringForce(1f).apply {
+                    dampingRatio = 0.62f
+                    stiffness = 380f
+                }
+                start()
+            }
+        }.start()
     }
 
     private fun createMiniDockIcon(
@@ -1213,7 +1491,11 @@ class OverlayController(
             setTextColor(if (!fastSelected) Color.parseColor("#FFFFFF") else Color.parseColor("#A1A1AA"))
             background = null
         }
-        animateSlidingIndicator(toFast = fastSelected, animate = true)
+        val changed = lastAnimatedMode != activeMode
+        lastAnimatedMode = activeMode
+        if (changed || slideXAnim?.isRunning != true) {
+            animateSlidingIndicator(toFast = fastSelected, animate = changed)
+        }
         updateDockButtonsVisuals()
     }
 
@@ -1240,7 +1522,7 @@ class OverlayController(
         val startW = lp.width.coerceAtLeast(1)
         if (startW != targetW) {
             ValueAnimator.ofInt(startW, targetW).apply {
-                duration = 180L
+                duration = 200L
                 addUpdateListener { anim ->
                     val w = anim.animatedValue as Int
                     val curLp = ind.layoutParams ?: return@addUpdateListener
@@ -1253,23 +1535,23 @@ class OverlayController(
             }
         }
 
-        // Trượt đàn hồi bằng SpringAnimation
+        // Trượt đàn hồi bằng SpringAnimation (~220-260ms)
         slideXAnim?.cancel()
         slideXAnim = SpringAnimation(ind, DynamicAnimation.TRANSLATION_X, targetX).apply {
             spring = SpringForce(targetX).apply {
-                dampingRatio = SpringForce.DAMPING_RATIO_MEDIUM_BOUNCY
-                stiffness = SpringForce.STIFFNESS_MEDIUM
+                dampingRatio = 0.62f
+                stiffness = 380f
             }
             start()
         }
 
-        // Giãn nhẹ chiều rộng (scaleX 1.15f) giữa quãng đường rồi nảy đàn hồi về 1.0f
+        // Giãn nhẹ chiều rộng (scaleX 1.12f) giữa quãng đường rồi nảy đàn hồi về 1.0f
         slideScaleAnim?.cancel()
-        ind.animate().scaleX(1.15f).setDuration(65L).withEndAction {
+        ind.animate().scaleX(1.12f).setDuration(65L).withEndAction {
             slideScaleAnim = SpringAnimation(ind, DynamicAnimation.SCALE_X, 1f).apply {
                 spring = SpringForce(1f).apply {
-                    dampingRatio = SpringForce.DAMPING_RATIO_MEDIUM_BOUNCY
-                    stiffness = SpringForce.STIFFNESS_MEDIUM
+                    dampingRatio = 0.62f
+                    stiffness = 380f
                 }
                 start()
             }
@@ -1364,6 +1646,13 @@ class OverlayController(
             value.toFloat(),
             appContext.resources.displayMetrics
         ).toInt()
+
+    private fun spF(value: Float): Float =
+        TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_SP,
+            value,
+            appContext.resources.displayMetrics
+        )
 
     private fun dpF(value: Float): Float =
         TypedValue.applyDimension(
@@ -1503,21 +1792,28 @@ private class DraggableDockPill(
 }
 
 /**
- * View đại diện cho đúng 1 hộp bản dịch khóa chặt trong boundingBox gốc.
- * Tự động co cỡ chữ bằng StaticLayout từ max 16sp xuống min 9sp và cắt gọn (...) nếu vẫn vượt khung.
+ * View đại diện cho 1 hộp bản dịch thông minh:
+ * - TUYỆT ĐỐI KHÔNG cắt chữ bằng "..." (không dùng ellipsize).
+ * - Khi phải xuống dòng (isWrapped = true), tăng độ đặc nền để che sạch chữ gốc phía sau.
  */
 private class AutoFitBoxView(
     context: Context,
     text: String,
     isDarkBackground: Boolean,
+    isWrapped: Boolean,
     innerWidth: Int,
-    targetInnerHeight: Float,
+    textSizePx: Float,
     private val padH: Float,
     private val padV: Float
 ) : View(context) {
 
     private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = if (isDarkBackground) Color.parseColor("#DC0F172A") else Color.parseColor("#EBFFFFFF")
+        color = when {
+            isDarkBackground && isWrapped -> Color.parseColor("#F50F172A")
+            isDarkBackground -> Color.parseColor("#EA0F172A")
+            isWrapped -> Color.parseColor("#F8FFFFFF")
+            else -> Color.parseColor("#F2FFFFFF")
+        }
         style = Paint.Style.FILL
     }
     private val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1528,17 +1824,18 @@ private class AutoFitBoxView(
     private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = if (isDarkBackground) Color.parseColor("#F8FAFC") else Color.parseColor("#0F172A")
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.NORMAL)
+        textSize = textSizePx
     }
 
     private val cornerRadius = dpF(4f)
-    private val minTextSizePx = spF(9f)
-    private val maxTextSizePx = spF(16f)
     private val rectF = RectF()
-    private val layout: StaticLayout
-
-    init {
-        layout = buildAutoFitLayout(text, innerWidth, targetInnerHeight)
-    }
+    private val layout: StaticLayout = StaticLayout.Builder
+        .obtain(text, 0, text.length, textPaint, max(1, innerWidth))
+        .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+        .setLineSpacing(0f, 1.04f)
+        .setIncludePad(false)
+        .setMaxLines(Int.MAX_VALUE)
+        .build()
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
@@ -1558,52 +1855,9 @@ private class AutoFitBoxView(
         canvas.restore()
     }
 
-    private fun buildAutoFitLayout(text: String, innerWidth: Int, innerHeight: Float): StaticLayout {
-        val initialSize = min(maxTextSizePx, max(minTextSizePx, innerHeight * 0.78f))
-        var size = initialSize
-        var best = createStaticLayout(text, innerWidth, size, maxLines = Int.MAX_VALUE, ellipsize = false)
-        while (size > minTextSizePx && best.height > innerHeight) {
-            size = max(minTextSizePx, size - dpF(0.5f))
-            best = createStaticLayout(text, innerWidth, size, maxLines = Int.MAX_VALUE, ellipsize = false)
-        }
-        if (best.height > innerHeight) {
-            textPaint.textSize = minTextSizePx
-            val maxLines = max(1, (innerHeight / max(1f, textPaint.fontSpacing)).toInt())
-            best = createStaticLayout(text, innerWidth, minTextSizePx, maxLines = maxLines, ellipsize = true)
-        }
-        return best
-    }
-
-    private fun createStaticLayout(
-        text: String,
-        innerWidth: Int,
-        textSizePx: Float,
-        maxLines: Int,
-        ellipsize: Boolean
-    ): StaticLayout {
-        textPaint.textSize = textSizePx
-        val builder = StaticLayout.Builder
-            .obtain(text, 0, text.length, textPaint, innerWidth)
-            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-            .setLineSpacing(0f, 1.0f)
-            .setIncludePad(false)
-            .setMaxLines(maxLines)
-        if (ellipsize) {
-            builder.setEllipsize(TextUtils.TruncateAt.END)
-        }
-        return builder.build()
-    }
-
     private fun dpF(value: Float): Float =
         TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_DIP,
-            value,
-            resources.displayMetrics
-        )
-
-    private fun spF(value: Float): Float =
-        TypedValue.applyDimension(
-            TypedValue.COMPLEX_UNIT_SP,
             value,
             resources.displayMetrics
         )

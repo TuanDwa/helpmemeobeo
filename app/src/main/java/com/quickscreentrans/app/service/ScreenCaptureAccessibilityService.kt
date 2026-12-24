@@ -351,10 +351,7 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
         if (shouldShow) {
             chatHideDebounceJob?.cancel()
             chatHideDebounceJob = null
-            app.chatOverlayController.show(
-                pair = settings.chatLangPair,
-                mode = settings.defaultMode
-            )
+            app.chatOverlayController.show()
         } else if (!isReplacingText && app.chatOverlayController.isShowing()) {
             scheduleChatPillHide(app)
         }
@@ -473,7 +470,7 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
                         rootInActiveWindow?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
                     }.getOrNull() ?: targetNode
                     if (app.settingsRepository.isChatTranslateEnabledSync()) {
-                        app.chatOverlayController.show(pair = pair, mode = mode)
+                        app.chatOverlayController.show()
                     } else {
                         app.chatOverlayController.hide()
                     }
@@ -749,11 +746,7 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
                 lastEditableNode = focusedEditable
             }
             if (imeOpen || focusedEditable != null) {
-                val settings = cachedSettings
-                app.chatOverlayController.show(
-                    pair = settings.chatLangPair,
-                    mode = settings.defaultMode
-                )
+                app.chatOverlayController.show()
             }
         }
     }
@@ -874,9 +867,7 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     ) {
         val app = application as? QuickScreenTransApp ?: return
         val settings = app.settingsRepository.getCurrentSettings()
-        val topExclusionPx = app.overlayController.getTopExclusionPx()
-        val pillExclusion: Rect = app.overlayController.getPillExclusionRect()
-            ?: Rect(0, 0, resources.displayMetrics.widthPixels, topExclusionPx)
+        val statusBarScreenPx = app.overlayController.getStatusBarHeightPx()
 
         val wasChatShowing = app.chatOverlayController.isShowing()
         if (isAutoScroll) {
@@ -884,12 +875,12 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
                 app.overlayController.setStatusText("Đang ở màn hình chính")
                 return
             }
-            // Không ẩn thanh nổi — chỉ tạm ẩn các hộp chữ dịch ~50ms trong khoảnh khắc takeScreenshot
-            app.overlayController.setBoxesInvisibleForScreenshot(true)
+            // Tạm ẩn cả hộp chữ dịch & thanh nổi đúng 1 frame ngắn (~40ms) để chụp màn hình SẠCH 100%
+            app.overlayController.setOverlaysHiddenForScreenshot(true)
             if (wasChatShowing) app.chatOverlayController.setTemporarilyHidden(true)
-            delay(50L)
+            delay(40L)
         } else {
-            // 1. Giữ nguyên thanh nổi nếu đang hiện, chỉ tạm ẩn hộp chữ ~50ms để không chụp dính chữ cũ
+            // 1. Giữ nguyên thanh nổi trong lúc chờ đóng Control Center, chỉ tạm ẩn hộp chữ cũ
             activeTargetPackage = null
             app.overlayController.setBoxesInvisibleForScreenshot(true)
             app.chatOverlayController.hide()
@@ -919,6 +910,9 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
             if (fgPkg != null && fgPkg != packageName && !shouldIgnorePackageSwitch(fgPkg)) {
                 activeTargetPackage = fgPkg
             }
+            // Tạm ẩn thanh nổi & hộp chữ đúng 1 frame ngắn ngay trước takeScreenshot để OCR lấy sạch chữ sau thanh
+            app.overlayController.setOverlaysHiddenForScreenshot(true)
+            delay(40L)
         }
 
         lastScreenshotElapsedMs = SystemClock.elapsedRealtime()
@@ -934,8 +928,8 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
                 mainExecutor,
                 object : TakeScreenshotCallback {
                     override fun onSuccess(screenshot: ScreenshotResult) {
-                        // Hiện lại ngay bản dịch cũ trong lúc luồng nền đang xử lý -> không chớp tắt
-                        app.overlayController.setBoxesInvisibleForScreenshot(false)
+                        // Hiện lại NGAY thanh nổi & bản dịch cũ trong lúc luồng nền đang xử lý -> không chớp tắt
+                        app.overlayController.setOverlaysHiddenForScreenshot(false)
                         if (wasChatShowing && isAutoScroll) {
                             app.chatOverlayController.setTemporarilyHidden(false)
                         }
@@ -987,6 +981,11 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
                                 // Cắt nhanh dải hậu cảnh phía sau thanh kính Liquid Glass trước khi recycle bitmap gốc
                                 app.overlayController.updatePillBackdrop(softwareBitmap)
 
+                                val statusBarBitmapPx = if (screenH > 0) {
+                                    (statusBarScreenPx.toFloat() * softwareBitmap.height / screenH.toFloat()).toInt()
+                                } else {
+                                    statusBarScreenPx
+                                }
                                 val imeTopBitmapPx = if (imeTopScreenPx != null && screenH > 0) {
                                     (imeTopScreenPx.toFloat() * softwareBitmap.height / screenH.toFloat()).toInt()
                                 } else {
@@ -995,8 +994,8 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
                                 val result = app.translationEngine.translateNewCapture(
                                     bitmap = softwareBitmap,
                                     settings = settings,
-                                    excludeTopPx = topExclusionPx,
-                                    excludeRect = pillExclusion,
+                                    excludeTopPx = statusBarBitmapPx,
+                                    excludeRect = null,
                                     excludeBottomPx = imeTopBitmapPx,
                                     filterSingleBottomKeys = hasFocusedInput,
                                     forceMode = forceMode
@@ -1026,7 +1025,7 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
                     }
 
                     override fun onFailure(errorCode: Int) {
-                        app.overlayController.setBoxesInvisibleForScreenshot(false)
+                        app.overlayController.setOverlaysHiddenForScreenshot(false)
                         if (wasChatShowing && isAutoScroll) {
                             app.chatOverlayController.setTemporarilyHidden(false)
                         }
@@ -1052,7 +1051,7 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
             )
         } catch (err: Throwable) {
             Log.e(TAG, "Lỗi gọi takeScreenshot", err)
-            app.overlayController.setBoxesInvisibleForScreenshot(false)
+            app.overlayController.setOverlaysHiddenForScreenshot(false)
             if (wasChatShowing && isAutoScroll) {
                 app.chatOverlayController.setTemporarilyHidden(false)
             }

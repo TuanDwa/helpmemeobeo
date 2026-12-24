@@ -10,8 +10,8 @@ enum class ChatLangPair(
     val langA: String,
     val langB: String
 ) {
-    VI_ZH("VI⇄ZH", "vi", "zh"),
-    VI_EN("VI⇄EN", "vi", "en"),
+    VI_ZH("Việt⇄ZH", "vi", "zh"),
+    VI_EN("Việt⇄EN", "vi", "en"),
     ZH_EN("ZH⇄EN", "zh", "en");
 
     fun next(): ChatLangPair {

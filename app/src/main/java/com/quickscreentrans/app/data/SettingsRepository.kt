@@ -41,7 +41,9 @@ class SettingsRepository(private val context: Context) {
         val mode = runCatching { TranslationMode.valueOf(modeRaw) }
             .getOrDefault(TranslationMode.FAST_MLKIT)
 
-        val pairRaw = prefs[Keys.CHAT_LANG_PAIR] ?: ChatLangPair.VI_ZH.name
+        val pairRaw = togglePrefs.getString(KEY_CHAT_LANG_PAIR, null)
+            ?: prefs[Keys.CHAT_LANG_PAIR]
+            ?: ChatLangPair.VI_ZH.name
         val chatPair = runCatching { ChatLangPair.valueOf(pairRaw) }
             .getOrDefault(ChatLangPair.VI_ZH)
 
@@ -141,7 +143,42 @@ class SettingsRepository(private val context: Context) {
         context.settingsDataStore.edit { it[Keys.CHAT_CONTEXT_ENABLED] = enabled }
     }
 
+    fun getChatLangPairSync(): ChatLangPair {
+        val raw = togglePrefs.getString(KEY_CHAT_LANG_PAIR, ChatLangPair.VI_ZH.name)
+            ?: ChatLangPair.VI_ZH.name
+        return runCatching { ChatLangPair.valueOf(raw) }.getOrDefault(ChatLangPair.VI_ZH)
+    }
+
+    fun setChatLangPairSync(pair: ChatLangPair) {
+        togglePrefs.edit().putString(KEY_CHAT_LANG_PAIR, pair.name).commit()
+    }
+
+    fun getChatModeSync(): TranslationMode {
+        val raw = togglePrefs.getString(KEY_CHAT_MODE, TranslationMode.FAST_MLKIT.name)
+            ?: TranslationMode.FAST_MLKIT.name
+        return runCatching { TranslationMode.valueOf(raw) }.getOrDefault(TranslationMode.FAST_MLKIT)
+    }
+
+    fun setChatModeSync(mode: TranslationMode) {
+        togglePrefs.edit().putString(KEY_CHAT_MODE, mode.name).commit()
+    }
+
+    fun getChatPillPositionSync(): Pair<Int, Int>? {
+        if (!togglePrefs.contains(KEY_CHAT_PILL_X) || !togglePrefs.contains(KEY_CHAT_PILL_Y)) {
+            return null
+        }
+        return togglePrefs.getInt(KEY_CHAT_PILL_X, 0) to togglePrefs.getInt(KEY_CHAT_PILL_Y, 0)
+    }
+
+    fun setChatPillPositionSync(x: Int, y: Int) {
+        togglePrefs.edit()
+            .putInt(KEY_CHAT_PILL_X, x)
+            .putInt(KEY_CHAT_PILL_Y, y)
+            .apply()
+    }
+
     suspend fun updateChatLangPair(pair: ChatLangPair) {
+        setChatLangPairSync(pair)
         context.settingsDataStore.edit { it[Keys.CHAT_LANG_PAIR] = pair.name }
     }
 
@@ -151,5 +188,9 @@ class SettingsRepository(private val context: Context) {
         private const val KEY_AUTO_SCROLL_ENABLED = "isAutoScrollEnabled"
         private const val KEY_SCREEN_SOURCE_LANG = "screenSourceLang"
         private const val KEY_DEFAULT_MODE = "defaultTranslationMode"
+        private const val KEY_CHAT_LANG_PAIR = "chatLangPairSync"
+        private const val KEY_CHAT_MODE = "chatTranslationMode"
+        private const val KEY_CHAT_PILL_X = "chatPillPosX"
+        private const val KEY_CHAT_PILL_Y = "chatPillPosY"
     }
 }

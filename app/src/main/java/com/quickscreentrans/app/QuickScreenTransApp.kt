@@ -121,13 +121,19 @@ class QuickScreenTransApp : Application() {
 
         chatOverlayController = ChatOverlayController(
             appContext = this,
+            initialPair = settingsRepository.getChatLangPairSync(),
+            initialMode = settingsRepository.getChatModeSync(),
+            loadSavedPosition = { settingsRepository.getChatPillPositionSync() },
+            onSavePosition = { x, y -> settingsRepository.setChatPillPositionSync(x, y) },
             onCyclePair = { newPair ->
+                settingsRepository.setChatLangPairSync(newPair)
                 appScope.launch {
                     settingsRepository.updateChatLangPair(newPair)
                 }
             },
-            onToggleMode = { _ ->
-                // Không ghi đè chế độ mặc định dịch màn hình (luôn giữ mặc định Nhanh)
+            onToggleMode = { newMode ->
+                // Lưu riêng chế độ dịch bàn phím, không ghi đè chế độ mặc định dịch màn hình (luôn giữ Nhanh)
+                settingsRepository.setChatModeSync(newMode)
             },
             onTranslateClick = { pair, mode ->
                 ScreenCaptureAccessibilityService.requestTranslateFocusedInput(pair, mode)
@@ -203,7 +209,11 @@ class QuickScreenTransApp : Application() {
             settingsRepository.updateSourceLang(newSourceLang)
             settingsRepository.updateTargetLang("vi")
             val mode = overlayController.getCurrentMode()
-            retranslateOnOverlay(mode)
+            if (overlayController.hasBoxes()) {
+                retranslateOnOverlay(mode)
+            } else {
+                ScreenCaptureAccessibilityService.requestQuickRecapture(mode)
+            }
         }
     }
 

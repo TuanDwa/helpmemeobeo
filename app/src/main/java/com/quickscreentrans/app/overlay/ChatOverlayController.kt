@@ -1,32 +1,60 @@
 package com.quickscreentrans.app.overlay
 
+import android.animation.ArgbEvaluator
+import android.animation.ValueAnimator
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.LinearGradient
+import android.graphics.Outline
+import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.RadialGradient
+import android.graphics.RectF
+import android.graphics.RenderEffect
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
+import android.view.WindowInsets
 import android.view.WindowManager
+import android.view.animation.OvershootInterpolator
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import com.quickscreentrans.app.data.ChatLangPair
 import com.quickscreentrans.app.data.TranslationMode
+import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
 
 /**
- * Thanh nút nổi siêu nhỏ (Phương án A) dùng cho "Dịch bàn phím ngay tại chỗ":
- * Chỉ hiện khi người dùng đang gõ chữ trong ô nhập liệu (Taobao, Zalo, WeChat, Messenger...).
- * Dùng FLAG_NOT_FOCUSABLE để KHÔNG bao giờ làm mất focus hoặc tụt bàn phím khi bấm dịch!
+ * Thanh nút nổi dịch nhanh trên bàn phím (In-Place Chat Translator) v3.4.0:
+ * - Khóa chiều rộng cố định 100% (Fixed Width: 256dp, 0px xê dịch ở mọi trạng thái).
+ * - Kéo thả tự do trên màn hình, clamp trong vùng an toàn và lưu tọa độ vào SharedPreferences.
+ * - Tách rạch ròi Drag vs Click qua touchSlop; debounce 280ms cho nút đổi ngôn ngữ & chế độ.
+ * - Giao diện Kính Lỏng Trong Suốt Sáng (Clear Liquid Glass) với RenderEffect nội bộ (KHÔNG làm mờ toàn màn hình).
  */
 class ChatOverlayController(
     private val appContext: Context,
+    initialPair: ChatLangPair,
+    initialMode: TranslationMode,
+    private val loadSavedPosition: () -> Pair<Int, Int>?,
+    private val onSavePosition: (Int, Int) -> Unit,
     private val onCyclePair: (ChatLangPair) -> Unit,
     private val onToggleMode: (TranslationMode) -> Unit,
     private val onTranslateClick: (ChatLangPair, TranslationMode) -> Unit,
@@ -36,24 +64,40 @@ class ChatOverlayController(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val windowManager =
         appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private val touchSlop = ViewConfiguration.get(appContext).scaledTouchSlop
+    private val argbEvaluator = ArgbEvaluator()
 
-    private var pillView: View? = null
+    private var pillView: DraggableClearGlassPill? = null
+    private var pillParams: WindowManager.LayoutParams? = null
     private var btnPair: TextView? = null
     private var btnMode: TextView? = null
+    private var modeChipBg: GradientDrawable? = null
+    private var modeColorAnim: ValueAnimator? = null
     private var spinner: ProgressBar? = null
     private var btnTranslate: TextView? = null
 
-    private var currentPair: ChatLangPair = ChatLangPair.VI_ZH
-    private var currentMode: TranslationMode = TranslationMode.FAST_MLKIT
+    private var currentPair: ChatLangPair = initialPair
+    private var currentMode: TranslationMode = initialMode
+    private var lastRenderedMode: TranslationMode? = null
     private var isLoading: Boolean = false
+    private var lastPairClickMs: Long = 0L
+    private var lastModeClickMs: Long = 0L
 
-    fun show(pair: ChatLangPair, mode: TranslationMode) {
+    private val pillWidthPx by lazy { dp(TOTAL_WIDTH_DP) }
+    private val pillHeightPx by lazy { dp(TOTAL_HEIGHT_DP) }
+
+    /**
+     * Hiện thanh dịch bàn phím mà KHÔNG ghi đè state đang hoạt động (currentPair / currentMode)
+     * bằng dữ liệu DataStore cũ từ các sự kiện Accessibility lặp lại.
+     */
+    fun show() {
         mainHandler.post {
             if (!Settings.canDrawOverlays(appContext)) return@post
-            currentPair = pair
-            currentMode = mode
             ensureAttached()
-            updateVisuals()
+            updatePairLabel()
+            if (lastRenderedMode == null) {
+                applyModeVisuals(currentMode, animate = false)
+            }
             pillView?.visibility = View.VISIBLE
         }
     }
@@ -63,8 +107,8 @@ class ChatOverlayController(
             isLoading = loading
             spinner?.visibility = if (loading) View.VISIBLE else View.GONE
             btnTranslate?.isEnabled = !loading
-            btnTranslate?.alpha = if (loading) 0.55f else 1f
-            btnTranslate?.text = if (loading) "..." else "Dịch"
+            btnTranslate?.alpha = if (loading) 0.65f else 1f
+            btnTranslate?.text = if (loading) "" else "Dịch"
         }
     }
 
@@ -89,19 +133,24 @@ class ChatOverlayController(
 
     fun destroy() {
         mainHandler.post {
+            modeColorAnim?.cancel()
+            modeColorAnim = null
             val view = pillView ?: return@post
             try {
                 if (view.isAttachedToWindow || view.parent != null) {
                     windowManager.removeViewImmediate(view)
                 }
             } catch (err: Throwable) {
-                Log.e("ChatOverlay", "Lỗi removeView chat pill", err)
+                Log.e(TAG, "Lỗi removeView chat pill", err)
             }
             pillView = null
+            pillParams = null
             btnPair = null
             btnMode = null
+            modeChipBg = null
             spinner = null
             btnTranslate = null
+            lastRenderedMode = null
             isLoading = false
         }
     }
@@ -111,99 +160,229 @@ class ChatOverlayController(
     private fun ensureAttached() {
         if (pillView != null) return
 
+        val container = DraggableClearGlassPill(
+            context = appContext,
+            touchSlop = touchSlop,
+            onDragStart = {
+                val lp = pillParams
+                (lp?.x ?: 0) to (lp?.y ?: 0)
+            },
+            onDragMove = { rawX, rawY ->
+                val lp = pillParams ?: return@DraggableClearGlassPill
+                val view = pillView ?: return@DraggableClearGlassPill
+                val (cx, cy) = clampPosition(rawX, rawY)
+                if (cx != lp.x || cy != lp.y) {
+                    lp.x = cx
+                    lp.y = cy
+                    runCatching {
+                        if (view.isAttachedToWindow || view.parent != null) {
+                            windowManager.updateViewLayout(view, lp)
+                        }
+                    }.onFailure { err ->
+                        Log.e(TAG, "Lỗi updateViewLayout khi kéo chat pill", err)
+                    }
+                }
+            },
+            onDragEnd = {
+                val lp = pillParams ?: return@DraggableClearGlassPill
+                onSavePosition(lp.x, lp.y)
+            }
+        ).apply {
+            elevation = dpF(10f)
+        }
+
         val row = LinearLayout(appContext).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(5), dp(4), dp(5), dp(4))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dpF(22f)
-                setColor(Color.parseColor("#EE0F172A"))
-                setStroke(dp(1), Color.parseColor("#8834D399"))
+            setPadding(dp(PAD_H_DP), dp(PAD_V_DP), dp(PAD_H_DP), dp(PAD_V_DP))
+        }
+
+        // 1. Nút cặp ngôn ngữ (khóa cố định 80dp)
+        btnPair = createGlassChip(
+            label = currentPair.shortLabel,
+            fillHex = "#28FFFFFF",
+            strokeHex = "#78FFFFFF",
+            textHex = "#FFFFFF"
+        ).apply {
+            setOnClickListener {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastPairClickMs < CLICK_DEBOUNCE_MS) return@setOnClickListener
+                lastPairClickMs = now
+                currentPair = currentPair.next()
+                updatePairLabel()
+                onCyclePair(currentPair)
             }
-            elevation = dpF(14f)
         }
 
-        btnPair = createChip(currentPair.shortLabel, "#1E293B", "#6EE7B7") {
-            currentPair = currentPair.next()
-            updateVisuals()
-            onCyclePair(currentPair)
+        // 2. Nút chế độ Nhanh / AI (khóa cố định 66dp, transition kính mượt 180ms)
+        val modeDrawable = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpF(999f)
+            setColor(Color.parseColor("#3038BDF8"))
+            setStroke(dp(1), Color.parseColor("#9938BDF8"))
         }
+        modeChipBg = modeDrawable
 
-        btnMode = createChip("Nhanh", "#1E293B", "#7DD3FC") {
-            currentMode = if (currentMode == TranslationMode.FAST_MLKIT) {
-                TranslationMode.DEEP_GEMINI
-            } else {
-                TranslationMode.FAST_MLKIT
+        btnMode = TextView(appContext).apply {
+            isSingleLine = true
+            maxLines = 1
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+            setTypeface(typeface, Typeface.BOLD)
+            setShadowLayer(dpF(2.8f), 0f, dpF(1f), Color.parseColor("#CC000000"))
+            background = modeDrawable
+            attachElasticPress(this)
+            setOnClickListener {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastModeClickMs < CLICK_DEBOUNCE_MS) return@setOnClickListener
+                lastModeClickMs = now
+                val nextMode = if (currentMode == TranslationMode.FAST_MLKIT) {
+                    TranslationMode.DEEP_GEMINI
+                } else {
+                    TranslationMode.FAST_MLKIT
+                }
+                currentMode = nextMode
+                applyModeVisuals(nextMode, animate = true)
+                onToggleMode(nextMode)
             }
-            updateVisuals()
-            onToggleMode(currentMode)
         }
 
+        // 3. Ô Dịch cố định 52dp chứa cả nhãn "Dịch" lẫn ProgressBar ở tâm (0px giật ngang khi loading)
+        val translateSlot = FrameLayout(appContext)
+        btnTranslate = createGlassChip(
+            label = "Dịch",
+            fillHex = "#3310B981",
+            strokeHex = "#9934D399",
+            textHex = "#6EE7B7"
+        ).apply {
+            setOnClickListener {
+                if (!isLoading) {
+                    onTranslateClick(currentPair, currentMode)
+                }
+            }
+        }
         spinner = ProgressBar(appContext, null, android.R.attr.progressBarStyleSmall).apply {
             isIndeterminate = true
             visibility = View.GONE
         }
+        translateSlot.addView(
+            btnTranslate,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        )
+        translateSlot.addView(
+            spinner,
+            FrameLayout.LayoutParams(dp(15), dp(15), Gravity.CENTER)
+        )
 
-        btnTranslate = createChip("Dịch", "#34D399", "#04101E") {
-            if (!isLoading) {
-                onTranslateClick(currentPair, currentMode)
+        // 4. Nút Đóng cố định 34dp
+        val btnClose = createGlassChip(
+            label = "✕",
+            fillHex = "#24FFFFFF",
+            strokeHex = "#66FFFFFF",
+            textHex = "#FFFFFF"
+        ).apply {
+            setOnClickListener {
+                hide()
+                onUserDismiss()
             }
         }
 
-        val btnClose = createChip("✕", "#334155", "#F8FAFC") {
-            hide()
-            onUserDismiss()
-        }
+        row.addView(btnPair, fixedChipParams(WIDTH_PAIR_DP, GAP_DP))
+        row.addView(btnMode, fixedChipParams(WIDTH_MODE_DP, GAP_DP))
+        row.addView(translateSlot, fixedChipParams(WIDTH_TRANSLATE_DP, GAP_DP))
+        row.addView(btnClose, fixedChipParams(WIDTH_CLOSE_DP, 0))
 
-        row.addView(btnPair, wrapMarginEnd(3))
-        row.addView(btnMode, wrapMarginEnd(3))
-        row.addView(
-            spinner,
-            LinearLayout.LayoutParams(dp(14), dp(14)).apply { marginEnd = dp(3) }
+        container.addView(
+            row,
+            FrameLayout.LayoutParams(pillWidthPx, pillHeightPx)
         )
-        row.addView(btnTranslate, wrapMarginEnd(3))
-        row.addView(btnClose, wrapMarginEnd(0))
 
-        val screenH = windowManager.currentWindowMetrics.bounds.height()
+        val bounds = windowManager.currentWindowMetrics.bounds
+        val saved = loadSavedPosition()
+        val initialX = saved?.first ?: (bounds.width() - pillWidthPx - dp(10))
+        val initialY = saved?.second ?: (bounds.height() * 0.43f).toInt()
+        val (clampedX, clampedY) = clampPosition(initialX, initialY)
+
         val params = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            pillWidthPx,
+            pillHeightPx,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.END
-            x = dp(8)
-            // Đặt sát phía trên bàn phím ảo mà không che nội dung tin nhắn phía trên
-            y = (screenH * 0.43f).toInt()
+            gravity = Gravity.TOP or Gravity.START
+            x = clampedX
+            y = clampedY
             layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
 
         runCatching {
-            windowManager.addView(row, params)
-            pillView = row
+            windowManager.addView(container, params)
+            pillView = container
+            pillParams = params
+            applyModeVisuals(currentMode, animate = false)
+        }.onFailure { err ->
+            Log.e(TAG, "Lỗi addView chat pill", err)
         }
     }
 
-    private fun updateVisuals() {
+    private fun updatePairLabel() {
         btnPair?.text = currentPair.shortLabel
-        val isAi = currentMode == TranslationMode.DEEP_GEMINI
-        btnMode?.text = if (isAi) "AI" else "Nhanh"
-        btnMode?.setTextColor(
-            Color.parseColor(if (isAi) "#FBBF24" else "#7DD3FC")
-        )
     }
 
-    private fun createChip(
+    private fun applyModeVisuals(mode: TranslationMode, animate: Boolean) {
+        val labelView = btnMode ?: return
+        val bg = modeChipBg ?: return
+        val isAi = mode == TranslationMode.DEEP_GEMINI
+        labelView.text = if (isAi) "AI" else "Nhanh"
+
+        val targetFill = Color.parseColor(if (isAi) "#33F59E0B" else "#3038BDF8")
+        val targetStroke = Color.parseColor(if (isAi) "#A6FBBF24" else "#9938BDF8")
+        val targetText = Color.parseColor(if (isAi) "#FCD34D" else "#38BDF8")
+
+        val prevMode = lastRenderedMode
+        lastRenderedMode = mode
+
+        if (!animate || prevMode == null || prevMode == mode) {
+            modeColorAnim?.cancel()
+            bg.setColor(targetFill)
+            bg.setStroke(dp(1), targetStroke)
+            labelView.setTextColor(targetText)
+            return
+        }
+
+        val fromAi = prevMode == TranslationMode.DEEP_GEMINI
+        val startFill = Color.parseColor(if (fromAi) "#33F59E0B" else "#3038BDF8")
+        val startStroke = Color.parseColor(if (fromAi) "#A6FBBF24" else "#9938BDF8")
+        val startText = Color.parseColor(if (fromAi) "#FCD34D" else "#38BDF8")
+
+        modeColorAnim?.cancel()
+        modeColorAnim = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 180L
+            addUpdateListener { anim ->
+                val f = anim.animatedValue as Float
+                val curFill = argbEvaluator.evaluate(f, startFill, targetFill) as Int
+                val curStroke = argbEvaluator.evaluate(f, startStroke, targetStroke) as Int
+                val curText = argbEvaluator.evaluate(f, startText, targetText) as Int
+                bg.setColor(curFill)
+                bg.setStroke(dp(1), curStroke)
+                labelView.setTextColor(curText)
+            }
+            start()
+        }
+    }
+
+    private fun createGlassChip(
         label: String,
-        bgHex: String,
-        textHex: String,
-        onClick: () -> Unit
+        fillHex: String,
+        strokeHex: String,
+        textHex: String
     ): TextView {
         return TextView(appContext).apply {
             text = label
@@ -211,23 +390,73 @@ class ChatOverlayController(
             maxLines = 1
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor(textHex))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
             setTypeface(typeface, Typeface.BOLD)
-            setPadding(dp(8), dp(5), dp(8), dp(5))
+            setShadowLayer(dpF(2.8f), 0f, dpF(1f), Color.parseColor("#CC000000"))
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                cornerRadius = dpF(16f)
-                setColor(Color.parseColor(bgHex))
+                cornerRadius = dpF(999f)
+                setColor(Color.parseColor(fillHex))
+                setStroke(dp(1), Color.parseColor(strokeHex))
             }
-            setOnClickListener { onClick() }
+            attachElasticPress(this)
         }
     }
 
-    private fun wrapMarginEnd(endDp: Int): LinearLayout.LayoutParams =
-        LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply {
+    private fun attachElasticPress(view: View) {
+        view.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.animate()
+                        .scaleX(0.95f)
+                        .scaleY(0.95f)
+                        .setDuration(85L)
+                        .start()
+                }
+                MotionEvent.ACTION_UP,
+                MotionEvent.ACTION_CANCEL -> {
+                    v.animate()
+                        .scaleX(1.0f)
+                        .scaleY(1.0f)
+                        .setDuration(180L)
+                        .setInterpolator(OvershootInterpolator(1.5f))
+                        .start()
+                }
+            }
+            // Luôn trả về false để không cản trở Drag interception hoặc OnClickListener
+            false
+        }
+    }
+
+    private fun clampPosition(rawX: Int, rawY: Int): Pair<Int, Int> {
+        val metrics = windowManager.currentWindowMetrics
+        val screenW = metrics.bounds.width()
+        val screenH = metrics.bounds.height()
+        val statusBarH = runCatching {
+            val top = metrics.windowInsets
+                .getInsetsIgnoringVisibility(WindowInsets.Type.statusBars()).top
+            if (top > 0) top else fallbackStatusBarPx()
+        }.getOrElse { fallbackStatusBarPx() }
+        val navBarH = runCatching {
+            metrics.windowInsets
+                .getInsetsIgnoringVisibility(WindowInsets.Type.navigationBars()).bottom
+        }.getOrDefault(0)
+
+        val minX = dp(6)
+        val maxX = max(minX, screenW - pillWidthPx - dp(6))
+        val minY = statusBarH + dp(6)
+        val maxY = max(minY, screenH - navBarH - pillHeightPx - dp(8))
+
+        return rawX.coerceIn(minX, maxX) to rawY.coerceIn(minY, maxY)
+    }
+
+    private fun fallbackStatusBarPx(): Int {
+        val resId = appContext.resources.getIdentifier("status_bar_height", "dimen", "android")
+        return if (resId > 0) appContext.resources.getDimensionPixelSize(resId) else dp(28)
+    }
+
+    private fun fixedChipParams(widthDp: Int, endDp: Int): LinearLayout.LayoutParams =
+        LinearLayout.LayoutParams(dp(widthDp), dp(CHIP_HEIGHT_DP)).apply {
             if (endDp > 0) marginEnd = dp(endDp)
         }
 
@@ -243,5 +472,247 @@ class ChatOverlayController(
             TypedValue.COMPLEX_UNIT_DIP,
             value,
             appContext.resources.displayMetrics
+        )
+
+    companion object {
+        private const val TAG = "ChatOverlay"
+        private const val CLICK_DEBOUNCE_MS = 280L
+
+        private const val PAD_H_DP = 6
+        private const val PAD_V_DP = 5
+        private const val GAP_DP = 4
+        private const val CHIP_HEIGHT_DP = 32
+        private const val WIDTH_PAIR_DP = 80
+        private const val WIDTH_MODE_DP = 66
+        private const val WIDTH_TRANSLATE_DP = 52
+        private const val WIDTH_CLOSE_DP = 34
+        private const val TOTAL_WIDTH_DP =
+            (PAD_H_DP * 2) + WIDTH_PAIR_DP + GAP_DP + WIDTH_MODE_DP + GAP_DP +
+                WIDTH_TRANSLATE_DP + GAP_DP + WIDTH_CLOSE_DP // 256dp
+        private const val TOTAL_HEIGHT_DP = (PAD_V_DP * 2) + CHIP_HEIGHT_DP // 42dp
+    }
+}
+
+/**
+ * Khung Kính Lỏng Trong Suốt Sáng (Clear Liquid Glass) có hỗ trợ kéo thả tự do toàn màn hình.
+ * - Blur cục bộ bằng RenderEffect (API 31+) CHỈ bên trong khung pill (tuyệt đối không làm mờ màn hình sau).
+ * - Tách bạch hoàn toàn Drag vs Click bằng touchSlop trong onInterceptTouchEvent/onTouchEvent.
+ */
+private class DraggableClearGlassPill(
+    context: Context,
+    private val touchSlop: Int,
+    private val onDragStart: () -> Pair<Int, Int>,
+    private val onDragMove: (Int, Int) -> Unit,
+    private val onDragEnd: () -> Unit
+) : FrameLayout(context) {
+
+    private val radiusPx = dpF(999f)
+    private val strokePx = dpF(1f)
+    private val rectF = RectF()
+    private val clipPath = Path()
+
+    private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val sheenPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val outerRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = strokePx
+        color = Color.parseColor("#280F172A")
+    }
+    private val specularRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = strokePx
+    }
+
+    private val frostChild = object : View(context) {
+        private val blobPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        override fun onDraw(canvas: Canvas) {
+            if (width <= 0 || height <= 0) return
+            blobPaint.shader = RadialGradient(
+                width * 0.24f,
+                height * 0.10f,
+                max(width, height) * 0.72f,
+                intArrayOf(
+                    Color.parseColor("#52FFFFFF"),
+                    Color.parseColor("#1CE0F2FE"),
+                    Color.TRANSPARENT
+                ),
+                floatArrayOf(0f, 0.55f, 1f),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), blobPaint)
+        }
+    }.apply {
+        isClickable = false
+        isFocusable = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            runCatching {
+                setRenderEffect(
+                    RenderEffect.createBlurEffect(dpF(12f), dpF(12f), Shader.TileMode.CLAMP)
+                )
+            }
+        }
+    }
+
+    private var downRawX = 0f
+    private var downRawY = 0f
+    private var startX = 0
+    private var startY = 0
+    private var isDragging = false
+
+    init {
+        setWillNotDraw(false)
+        clipToOutline = true
+        outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                val r = min(radiusPx, min(view.width, view.height) * 0.5f)
+                outline.setRoundRect(0, 0, view.width, view.height, r)
+            }
+        }
+        addView(
+            frostChild,
+            LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        if (w <= 0 || h <= 0) return
+        val effectiveR = min(radiusPx, min(w, h) * 0.5f)
+        rectF.set(0f, 0f, w.toFloat(), h.toFloat())
+        clipPath.reset()
+        clipPath.addRoundRect(rectF, effectiveR, effectiveR, Path.Direction.CW)
+
+        fillPaint.shader = LinearGradient(
+            0f, 0f, 0f, h.toFloat(),
+            intArrayOf(
+                Color.parseColor("#36FFFFFF"),
+                Color.parseColor("#26F8FAFC"),
+                Color.parseColor("#30E2E8F0")
+            ),
+            floatArrayOf(0f, 0.52f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        sheenPaint.shader = LinearGradient(
+            0f, 0f, 0f, h * 0.48f,
+            intArrayOf(
+                Color.parseColor("#38FFFFFF"),
+                Color.TRANSPARENT
+            ),
+            null,
+            Shader.TileMode.CLAMP
+        )
+        specularRimPaint.shader = LinearGradient(
+            0f, 0f, w.toFloat(), h.toFloat(),
+            intArrayOf(
+                Color.parseColor("#CCFFFFFF"),
+                Color.parseColor("#55FFFFFF"),
+                Color.parseColor("#99FFFFFF")
+            ),
+            floatArrayOf(0f, 0.5f, 1f),
+            Shader.TileMode.CLAMP
+        )
+    }
+
+    override fun dispatchDraw(canvas: Canvas) {
+        if (width > 0 && height > 0) {
+            val r = min(radiusPx, min(width, height) * 0.5f)
+            canvas.save()
+            canvas.clipPath(clipPath)
+            drawChild(canvas, frostChild, drawingTime)
+            canvas.drawRect(rectF, fillPaint)
+            canvas.drawRect(0f, 0f, width.toFloat(), height * 0.48f, sheenPaint)
+            canvas.restore()
+
+            for (i in 0 until childCount) {
+                val child = getChildAt(i)
+                if (child !== frostChild && child.visibility == View.VISIBLE) {
+                    drawChild(canvas, child, drawingTime)
+                }
+            }
+
+            // Viền ngoài mảnh tối nhẹ để rõ form trên nền trắng (Zalo/Taobao)
+            val half = strokePx * 0.5f
+            canvas.drawRoundRect(half, half, width - half, height - half, r, r, outerRimPaint)
+            // Viền trong sáng phản quang thủy tinh
+            val inset = strokePx * 1.4f
+            canvas.drawRoundRect(
+                inset, inset, width - inset, height - inset,
+                max(0f, r - inset), max(0f, r - inset), specularRimPaint
+            )
+        } else {
+            super.dispatchDraw(canvas)
+        }
+    }
+
+    override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downRawX = ev.rawX
+                downRawY = ev.rawY
+                val pos = onDragStart()
+                startX = pos.first
+                startY = pos.second
+                isDragging = false
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dist = hypot(
+                    (ev.rawX - downRawX).toDouble(),
+                    (ev.rawY - downRawY).toDouble()
+                )
+                if (dist > touchSlop) {
+                    isDragging = true
+                    return true
+                }
+            }
+            MotionEvent.ACTION_UP,
+            MotionEvent.ACTION_CANCEL -> {
+                isDragging = false
+            }
+        }
+        return false
+    }
+
+    override fun onTouchEvent(ev: MotionEvent): Boolean {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                downRawX = ev.rawX
+                downRawY = ev.rawY
+                val pos = onDragStart()
+                startX = pos.first
+                startY = pos.second
+                isDragging = false
+                return true
+            }
+            MotionEvent.ACTION_MOVE -> {
+                val dx = ev.rawX - downRawX
+                val dy = ev.rawY - downRawY
+                if (!isDragging && hypot(dx.toDouble(), dy.toDouble()) > touchSlop) {
+                    isDragging = true
+                }
+                if (isDragging) {
+                    onDragMove(startX + dx.toInt(), startY + dy.toInt())
+                }
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                if (isDragging) {
+                    isDragging = false
+                    onDragEnd()
+                }
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                isDragging = false
+                return true
+            }
+        }
+        return super.onTouchEvent(ev)
+    }
+
+    private fun dpF(value: Float): Float =
+        TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            value,
+            resources.displayMetrics
         )
 }
