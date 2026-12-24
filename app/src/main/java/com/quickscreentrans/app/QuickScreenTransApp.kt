@@ -36,6 +36,10 @@ class QuickScreenTransApp : Application() {
     var isTranslationPaused: Boolean = false
         private set
 
+    @Volatile
+    var isCopyFreezeActive: Boolean = false
+        private set
+
     fun setScreenTranslateActive(active: Boolean) {
         isScreenTranslateActive = active
     }
@@ -46,6 +50,10 @@ class QuickScreenTransApp : Application() {
 
     fun setTranslationPaused(paused: Boolean) {
         isTranslationPaused = paused
+    }
+
+    fun setCopyFreezeActive(frozen: Boolean) {
+        isCopyFreezeActive = frozen
     }
 
     lateinit var settingsRepository: SettingsRepository
@@ -78,12 +86,15 @@ class QuickScreenTransApp : Application() {
             settingsRepository.updateDefaultMode(TranslationMode.FAST_MLKIT)
         }
         translationEngine = TranslationEngine()
+        val initialLiquidGlass = settingsRepository.isLiquidGlassEnabledSync()
         overlayController = OverlayController(
             appContext = this,
             initialSourceLang = settingsRepository.getScreenSourceLangSync(),
             initialAutoScroll = isAutoScrollEnabled,
+            initialLiquidGlass = initialLiquidGlass,
             onSwitchMode = { newMode ->
                 isTranslationPaused = false
+                isCopyFreezeActive = false
                 if (overlayController.hasBoxes()) {
                     retranslateOnOverlay(newMode)
                 } else {
@@ -92,6 +103,7 @@ class QuickScreenTransApp : Application() {
             },
             onToggleLangPair = { newSourceLang ->
                 isTranslationPaused = false
+                isCopyFreezeActive = false
                 switchScreenLangPair(newSourceLang)
             },
             onToggleAutoScroll = { enabled ->
@@ -103,13 +115,21 @@ class QuickScreenTransApp : Application() {
                     ScreenCaptureAccessibilityService.cancelPendingAutoScroll()
                 }
             },
+            onCopyModeChanged = { active ->
+                isCopyFreezeActive = active
+                if (active) {
+                    ScreenCaptureAccessibilityService.cancelPendingAutoScroll()
+                }
+            },
             onStopPause = {
                 isTranslationPaused = true
+                isCopyFreezeActive = false
                 ScreenCaptureAccessibilityService.cancelPendingAutoScroll()
             },
             onDismissed = {
                 isScreenTranslateActive = false
                 isTranslationPaused = false
+                isCopyFreezeActive = false
                 ScreenCaptureAccessibilityService.cancelPendingAutoScroll()
             },
             onPassThroughGesture = { startX, startY, endX, endY, durationMs ->
@@ -123,6 +143,7 @@ class QuickScreenTransApp : Application() {
             appContext = this,
             initialPair = settingsRepository.getChatLangPairSync(),
             initialMode = settingsRepository.getChatModeSync(),
+            initialLiquidGlass = initialLiquidGlass,
             loadSavedPosition = { settingsRepository.getChatPillPositionSync() },
             onSavePosition = { x, y -> settingsRepository.setChatPillPositionSync(x, y) },
             onCyclePair = { newPair ->
@@ -200,6 +221,15 @@ class QuickScreenTransApp : Application() {
         }
         appScope.launch {
             settingsRepository.updateChatTranslatorEnabled(enabled)
+        }
+    }
+
+    fun setLiquidGlassEnabled(enabled: Boolean) {
+        settingsRepository.setLiquidGlassEnabledSync(enabled)
+        overlayController.setLiquidGlassEnabled(enabled)
+        chatOverlayController.setLiquidGlassEnabled(enabled)
+        appScope.launch {
+            settingsRepository.updateLiquidGlassEnabled(enabled)
         }
     }
 

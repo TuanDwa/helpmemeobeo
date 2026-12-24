@@ -35,14 +35,15 @@ class KeepAliveForegroundService : Service() {
 
     private fun ensureChannel() {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        runCatching { nm.deleteNotificationChannel(LEGACY_CHANNEL_ID) }
         val existing = nm.getNotificationChannel(CHANNEL_ID)
         if (existing != null) return
         val channel = NotificationChannel(
             CHANNEL_ID,
-            "Dịch vụ dịch nhanh nền",
+            "SestoTrans - Dịch vụ nền",
             NotificationManager.IMPORTANCE_LOW
         ).apply {
-            description = "Giữ QuickScreenTrans sẵn sàng trên thanh điều khiển HyperOS"
+            description = "Giữ SestoTrans sẵn sàng trên thanh điều khiển HyperOS"
             setShowBadge(false)
             enableVibration(false)
             setSound(null, null)
@@ -64,8 +65,8 @@ class KeepAliveForegroundService : Service() {
 
             val notification = Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_translate_tile)
-                .setContentTitle("QuickScreenTrans đang sẵn sàng")
-                .setContentText("Bấm Dịch nhanh trên Control Center hoặc gõ chat để dịch.")
+                .setContentTitle("SestoTrans đang sẵn sàng")
+                .setContentText("Bấm Dịch màn hình, Dịch bàn phím hoặc Khoanh AI trên Control Center.")
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setContentIntent(pendingIntent)
@@ -87,7 +88,8 @@ class KeepAliveForegroundService : Service() {
 
     companion object {
         private const val TAG = "KeepAliveFGS"
-        private const val CHANNEL_ID = "qst_keep_alive"
+        private const val LEGACY_CHANNEL_ID = "qst_keep_alive"
+        private const val CHANNEL_ID = "sestotrans_keep_alive"
         private const val NOTIF_ID = 1001
 
         fun start(context: Context) {

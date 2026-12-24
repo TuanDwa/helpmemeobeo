@@ -53,6 +53,7 @@ class ChatOverlayController(
     private val appContext: Context,
     initialPair: ChatLangPair,
     initialMode: TranslationMode,
+    initialLiquidGlass: Boolean = true,
     private val loadSavedPosition: () -> Pair<Int, Int>?,
     private val onSavePosition: (Int, Int) -> Unit,
     private val onCyclePair: (ChatLangPair) -> Unit,
@@ -75,9 +76,11 @@ class ChatOverlayController(
     private var modeColorAnim: ValueAnimator? = null
     private var spinner: ProgressBar? = null
     private var btnTranslate: TextView? = null
+    private var btnCloseRef: TextView? = null
 
     private var currentPair: ChatLangPair = initialPair
     private var currentMode: TranslationMode = initialMode
+    private var liquidGlassEnabled: Boolean = initialLiquidGlass
     private var lastRenderedMode: TranslationMode? = null
     private var isLoading: Boolean = false
     private var lastPairClickMs: Long = 0L
@@ -85,6 +88,14 @@ class ChatOverlayController(
 
     private val pillWidthPx by lazy { dp(TOTAL_WIDTH_DP) }
     private val pillHeightPx by lazy { dp(TOTAL_HEIGHT_DP) }
+
+    fun setLiquidGlassEnabled(enabled: Boolean) {
+        mainHandler.post {
+            liquidGlassEnabled = enabled
+            pillView?.setLiquidGlassEnabled(enabled)
+            refreshChipGlassStyles()
+        }
+    }
 
     /**
      * Hiện thanh dịch bàn phím mà KHÔNG ghi đè state đang hoạt động (currentPair / currentMode)
@@ -150,6 +161,7 @@ class ChatOverlayController(
             modeChipBg = null
             spinner = null
             btnTranslate = null
+            btnCloseRef = null
             lastRenderedMode = null
             isLoading = false
         }
@@ -162,6 +174,7 @@ class ChatOverlayController(
 
         val container = DraggableClearGlassPill(
             context = appContext,
+            initialLiquidGlass = liquidGlassEnabled,
             touchSlop = touchSlop,
             onDragStart = {
                 val lp = pillParams
@@ -289,6 +302,7 @@ class ChatOverlayController(
                 onUserDismiss()
             }
         }
+        btnCloseRef = btnClose
 
         row.addView(btnPair, fixedChipParams(WIDTH_PAIR_DP, GAP_DP))
         row.addView(btnMode, fixedChipParams(WIDTH_MODE_DP, GAP_DP))
@@ -326,9 +340,26 @@ class ChatOverlayController(
             windowManager.addView(container, params)
             pillView = container
             pillParams = params
+            refreshChipGlassStyles()
             applyModeVisuals(currentMode, animate = false)
         }.onFailure { err ->
             Log.e(TAG, "Lỗi addView chat pill", err)
+        }
+    }
+
+    private fun refreshChipGlassStyles() {
+        val glass = liquidGlassEnabled
+        (btnPair?.background as? GradientDrawable)?.apply {
+            setColor(Color.parseColor(if (glass) "#28FFFFFF" else "#24FFFFFF"))
+            setStroke(dp(1), Color.parseColor(if (glass) "#78FFFFFF" else "#40FFFFFF"))
+        }
+        (btnTranslate?.background as? GradientDrawable)?.apply {
+            setColor(Color.parseColor(if (glass) "#3310B981" else "#2E10B981"))
+            setStroke(dp(1), Color.parseColor(if (glass) "#9934D399" else "#6634D399"))
+        }
+        (btnCloseRef?.background as? GradientDrawable)?.apply {
+            setColor(Color.parseColor(if (glass) "#24FFFFFF" else "#1FFFFFFF"))
+            setStroke(dp(1), Color.parseColor(if (glass) "#66FFFFFF" else "#38FFFFFF"))
         }
     }
 
@@ -482,13 +513,13 @@ class ChatOverlayController(
         private const val PAD_V_DP = 5
         private const val GAP_DP = 4
         private const val CHIP_HEIGHT_DP = 32
-        private const val WIDTH_PAIR_DP = 80
+        private const val WIDTH_PAIR_DP = 74
         private const val WIDTH_MODE_DP = 66
         private const val WIDTH_TRANSLATE_DP = 52
         private const val WIDTH_CLOSE_DP = 34
         private const val TOTAL_WIDTH_DP =
             (PAD_H_DP * 2) + WIDTH_PAIR_DP + GAP_DP + WIDTH_MODE_DP + GAP_DP +
-                WIDTH_TRANSLATE_DP + GAP_DP + WIDTH_CLOSE_DP // 256dp
+                WIDTH_TRANSLATE_DP + GAP_DP + WIDTH_CLOSE_DP // 250dp
         private const val TOTAL_HEIGHT_DP = (PAD_V_DP * 2) + CHIP_HEIGHT_DP // 42dp
     }
 }
@@ -500,12 +531,14 @@ class ChatOverlayController(
  */
 private class DraggableClearGlassPill(
     context: Context,
+    initialLiquidGlass: Boolean,
     private val touchSlop: Int,
     private val onDragStart: () -> Pair<Int, Int>,
     private val onDragMove: (Int, Int) -> Unit,
     private val onDragEnd: () -> Unit
 ) : FrameLayout(context) {
 
+    private var liquidGlassEnabled: Boolean = initialLiquidGlass
     private val radiusPx = dpF(999f)
     private val strokePx = dpF(1f)
     private val rectF = RectF()
@@ -521,6 +554,15 @@ private class DraggableClearGlassPill(
     private val specularRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = strokePx
+    }
+    private val flatFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+        color = Color.parseColor("#A6000000")
+    }
+    private val flatRimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = strokePx
+        color = Color.parseColor("#3DFFFFFF")
     }
 
     private val frostChild = object : View(context) {
@@ -544,13 +586,35 @@ private class DraggableClearGlassPill(
     }.apply {
         isClickable = false
         isFocusable = false
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        visibility = if (initialLiquidGlass) View.VISIBLE else View.GONE
+        if (initialLiquidGlass && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             runCatching {
                 setRenderEffect(
                     RenderEffect.createBlurEffect(dpF(12f), dpF(12f), Shader.TileMode.CLAMP)
                 )
             }
         }
+    }
+
+    fun setLiquidGlassEnabled(enabled: Boolean) {
+        if (liquidGlassEnabled == enabled) return
+        liquidGlassEnabled = enabled
+        if (!enabled) {
+            frostChild.visibility = View.GONE
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching { frostChild.setRenderEffect(null) }
+            }
+        } else {
+            frostChild.visibility = View.VISIBLE
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching {
+                    frostChild.setRenderEffect(
+                        RenderEffect.createBlurEffect(dpF(12f), dpF(12f), Shader.TileMode.CLAMP)
+                    )
+                }
+            }
+        }
+        invalidate()
     }
 
     private var downRawX = 0f
@@ -618,9 +682,14 @@ private class DraggableClearGlassPill(
             val r = min(radiusPx, min(width, height) * 0.5f)
             canvas.save()
             canvas.clipPath(clipPath)
-            drawChild(canvas, frostChild, drawingTime)
-            canvas.drawRect(rectF, fillPaint)
-            canvas.drawRect(0f, 0f, width.toFloat(), height * 0.48f, sheenPaint)
+            if (liquidGlassEnabled) {
+                drawChild(canvas, frostChild, drawingTime)
+                canvas.drawRect(rectF, fillPaint)
+                canvas.drawRect(0f, 0f, width.toFloat(), height * 0.48f, sheenPaint)
+            } else {
+                // Chế độ tiết kiệm pin: đen mờ phẳng ~65% (#A6000000), không blur/sheen
+                canvas.drawRect(rectF, flatFillPaint)
+            }
             canvas.restore()
 
             for (i in 0 until childCount) {
@@ -630,15 +699,19 @@ private class DraggableClearGlassPill(
                 }
             }
 
-            // Viền ngoài mảnh tối nhẹ để rõ form trên nền trắng (Zalo/Taobao)
             val half = strokePx * 0.5f
-            canvas.drawRoundRect(half, half, width - half, height - half, r, r, outerRimPaint)
-            // Viền trong sáng phản quang thủy tinh
-            val inset = strokePx * 1.4f
-            canvas.drawRoundRect(
-                inset, inset, width - inset, height - inset,
-                max(0f, r - inset), max(0f, r - inset), specularRimPaint
-            )
+            if (liquidGlassEnabled) {
+                // Viền ngoài mảnh tối nhẹ để rõ form trên nền trắng (Zalo/Taobao)
+                canvas.drawRoundRect(half, half, width - half, height - half, r, r, outerRimPaint)
+                // Viền trong sáng phản quang thủy tinh
+                val inset = strokePx * 1.4f
+                canvas.drawRoundRect(
+                    inset, inset, width - inset, height - inset,
+                    max(0f, r - inset), max(0f, r - inset), specularRimPaint
+                )
+            } else {
+                canvas.drawRoundRect(half, half, width - half, height - half, r, r, flatRimPaint)
+            }
         } else {
             super.dispatchDraw(canvas)
         }

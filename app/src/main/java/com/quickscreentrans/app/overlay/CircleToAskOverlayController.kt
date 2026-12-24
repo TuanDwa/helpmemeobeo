@@ -414,7 +414,7 @@ class CircleToAskOverlayController(
                 result.fold(
                     onSuccess = { extracted ->
                         if (extracted.isNotBlank()) {
-                            copyToClipboard("QuickScreenTrans-OCR", extracted, "Đã copy chữ đã chọn")
+                            copyToClipboard("SestoTrans-OCR", extracted, "Đã copy chữ đã chọn")
                         } else {
                             Toast.makeText(appContext, "Không tìm thấy chữ trong vùng chọn.", Toast.LENGTH_SHORT).show()
                         }
@@ -673,7 +673,7 @@ class CircleToAskOverlayController(
         }
         val chipCopy = createCtsChip("Copy", "#2422D3EE", "#BAE6FD") {
             if (lastModelReply.isNotBlank()) {
-                copyToClipboard("QuickScreenTrans-AI", lastModelReply, "Đã copy câu trả lời AI")
+                copyToClipboard("SestoTrans-AI", lastModelReply, "Đã copy câu trả lời AI")
             } else {
                 Toast.makeText(appContext, "Chưa có câu trả lời để copy.", Toast.LENGTH_SHORT).show()
             }
@@ -894,7 +894,7 @@ class CircleToAskOverlayController(
                 }
             }
             setOnLongClickListener {
-                copyToClipboard("QuickScreenTrans-AI", text, "Đã copy tin nhắn")
+                copyToClipboard("SestoTrans-AI", text, "Đã copy tin nhắn")
                 true
             }
         }

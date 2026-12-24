@@ -32,9 +32,11 @@ import kotlin.math.min
  */
 class LiquidGlassFrameLayout(
     context: Context,
-    private val radiusDp: Float
+    private val radiusDp: Float,
+    initialLiquidGlass: Boolean = true
 ) : FrameLayout(context) {
 
+    private var liquidGlassEnabled: Boolean = initialLiquidGlass
     private val radiusPx = dpF(radiusDp)
     private val strokeWidthPx = dpF(1f)
     private val rectF = RectF()
@@ -52,7 +54,7 @@ class LiquidGlassFrameLayout(
         scaleType = ImageView.ScaleType.CENTER_CROP
         visibility = View.GONE
         alpha = 0.88f
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        if (liquidGlassEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             runCatching {
                 setRenderEffect(
                     RenderEffect.createBlurEffect(dpF(18f), dpF(18f), Shader.TileMode.CLAMP)
@@ -76,7 +78,40 @@ class LiquidGlassFrameLayout(
         )
     }
 
+    fun setLiquidGlassEnabled(enabled: Boolean) {
+        if (liquidGlassEnabled == enabled) return
+        liquidGlassEnabled = enabled
+        if (!enabled) {
+            val old = backdropBitmap
+            backdropBitmap = null
+            backdropImageView.setImageDrawable(null)
+            backdropImageView.visibility = View.GONE
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching { backdropImageView.setRenderEffect(null) }
+            }
+            if (old != null && !old.isRecycled) {
+                runCatching { old.recycle() }
+            }
+        } else {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching {
+                    backdropImageView.setRenderEffect(
+                        RenderEffect.createBlurEffect(dpF(18f), dpF(18f), Shader.TileMode.CLAMP)
+                    )
+                }
+            }
+        }
+        rebuildShaders(width, height)
+        invalidate()
+    }
+
     fun setBackdropBitmap(bmp: Bitmap?) {
+        if (!liquidGlassEnabled) {
+            if (bmp != null && !bmp.isRecycled) {
+                runCatching { bmp.recycle() }
+            }
+            return
+        }
         val old = backdropBitmap
         if (bmp != null && !bmp.isRecycled) {
             backdropBitmap = bmp
@@ -110,6 +145,15 @@ class LiquidGlassFrameLayout(
 
     private fun rebuildShaders(w: Int, h: Int) {
         if (w <= 0 || h <= 0) return
+        if (!liquidGlassEnabled) {
+            fillPaint.shader = null
+            fillPaint.color = Color.parseColor("#A6000000")
+            sheenPaint.shader = null
+            sheenPaint.color = Color.TRANSPARENT
+            rimPaint.shader = null
+            rimPaint.color = Color.parseColor("#38FFFFFF")
+            return
+        }
         val hasBackdrop = backdropBitmap != null && backdropImageView.visibility == View.VISIBLE
         val topFill = if (hasBackdrop) "#B8121216" else "#CC121216"
         val midFill = if (hasBackdrop) "#C4141419" else "#D4141419"
@@ -150,16 +194,21 @@ class LiquidGlassFrameLayout(
             val effectiveRadius = min(radiusPx, min(width, height) * 0.5f)
             canvas.save()
             canvas.clipPath(clipPath)
-            // Vẽ ảnh nền kính mờ trước (nếu có)
-            if (backdropImageView.visibility == View.VISIBLE) {
-                drawChild(canvas, backdropImageView, drawingTime)
+            if (liquidGlassEnabled) {
+                // Vẽ ảnh nền kính mờ trước (nếu có)
+                if (backdropImageView.visibility == View.VISIBLE) {
+                    drawChild(canvas, backdropImageView, drawingTime)
+                }
+                // Phủ lớp kính tint bán trong suốt + ánh phản quang mép trên
+                canvas.drawRect(rectF, fillPaint)
+                canvas.drawRect(0f, 0f, width.toFloat(), height * 0.55f, sheenPaint)
+            } else {
+                // Chế độ tiết kiệm pin: nền đen mờ phẳng ~65% (#A6000000), không blur/sheen
+                canvas.drawRect(rectF, fillPaint)
             }
-            // Phủ lớp kính tint bán trong suốt + ánh phản quang mép trên
-            canvas.drawRect(rectF, fillPaint)
-            canvas.drawRect(0f, 0f, width.toFloat(), height * 0.55f, sheenPaint)
             canvas.restore()
 
-            // Vẽ các view con (nút bấm, text...) phía trên lớp kính
+            // Vẽ các view con (nút bấm, text...) phía trên lớp nền
             for (i in 0 until childCount) {
                 val child = getChildAt(i)
                 if (child !== backdropImageView && child.visibility == View.VISIBLE) {
@@ -167,7 +216,7 @@ class LiquidGlassFrameLayout(
                 }
             }
 
-            // Viền phản quang 3D mảnh 1dp sắc nét
+            // Viền mỏng 1dp sắc nét
             val half = strokeWidthPx * 0.5f
             canvas.drawRoundRect(
                 half,

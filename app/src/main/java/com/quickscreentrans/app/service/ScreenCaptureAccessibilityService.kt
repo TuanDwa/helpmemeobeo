@@ -221,6 +221,7 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
 
             AccessibilityEvent.TYPE_VIEW_SCROLLED -> {
                 if (app.isCircleModeActive ||
+                    app.isCopyFreezeActive ||
                     !app.isAutoScrollEnabled ||
                     !app.overlayController.isShowing() ||
                     app.isTranslationPaused ||
@@ -239,6 +240,7 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
                 scrollDebounceJob = serviceScope.launch {
                     delay(SCROLL_DEBOUNCE_MS)
                     if (!app.isAutoScrollEnabled ||
+                        app.isCopyFreezeActive ||
                         !app.overlayController.isShowing() ||
                         app.isTranslationPaused ||
                         isPausedOnHome
@@ -249,6 +251,7 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
                         delay(MIN_SCREENSHOT_INTERVAL_MS - elapsedSinceLast)
                     }
                     if (!app.isAutoScrollEnabled ||
+                        app.isCopyFreezeActive ||
                         !app.overlayController.isShowing() ||
                         app.isTranslationPaused ||
                         isPausedOnHome
@@ -493,7 +496,7 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
                             mainExecutor.execute {
                                 try {
                                     val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                    cm?.setPrimaryClip(ClipData.newPlainText("QuickScreenTrans", safeTranslated))
+                                    cm?.setPrimaryClip(ClipData.newPlainText("SestoTrans", safeTranslated))
                                     Toast.makeText(
                                         this@ScreenCaptureAccessibilityService,
                                         "Đã dịch & copy (bấm Dán)",
@@ -612,6 +615,7 @@ class ScreenCaptureAccessibilityService : AccessibilityService() {
     private fun startCircleToAsk() {
         val app = application as? QuickScreenTransApp ?: return
         cancelPendingInternal()
+        app.setCopyFreezeActive(false)
         app.setCircleModeActive(true)
         app.overlayController.clearBoxesOnly()
         app.overlayController.setPillVisible(false)

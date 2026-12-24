@@ -33,6 +33,7 @@ class SettingsRepository(private val context: Context) {
         val CHAT_TRANSLATOR_ENABLED = booleanPreferencesKey("chat_translator_enabled")
         val CHAT_CONTEXT_ENABLED = booleanPreferencesKey("chat_context_enabled")
         val CHAT_LANG_PAIR = stringPreferencesKey("chat_lang_pair")
+        val LIQUID_GLASS_ENABLED = booleanPreferencesKey("liquid_glass_enabled")
     }
 
     val settingsFlow: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
@@ -68,7 +69,8 @@ class SettingsRepository(private val context: Context) {
             captureDelayMs = (prefs[Keys.CAPTURE_DELAY_MS] ?: 1000L).coerceIn(400L, 1500L),
             chatTranslatorEnabled = isChatTranslateEnabledSync(),
             chatContextEnabled = prefs[Keys.CHAT_CONTEXT_ENABLED] ?: true,
-            chatLangPair = chatPair
+            chatLangPair = chatPair,
+            liquidGlassEnabled = isLiquidGlassEnabledSync()
         )
     }
 
@@ -177,6 +179,19 @@ class SettingsRepository(private val context: Context) {
             .apply()
     }
 
+    fun isLiquidGlassEnabledSync(): Boolean {
+        return togglePrefs.getBoolean(KEY_LIQUID_GLASS_ENABLED, true)
+    }
+
+    fun setLiquidGlassEnabledSync(enabled: Boolean) {
+        togglePrefs.edit().putBoolean(KEY_LIQUID_GLASS_ENABLED, enabled).commit()
+    }
+
+    suspend fun updateLiquidGlassEnabled(enabled: Boolean) {
+        setLiquidGlassEnabledSync(enabled)
+        context.settingsDataStore.edit { it[Keys.LIQUID_GLASS_ENABLED] = enabled }
+    }
+
     suspend fun updateChatLangPair(pair: ChatLangPair) {
         setChatLangPairSync(pair)
         context.settingsDataStore.edit { it[Keys.CHAT_LANG_PAIR] = pair.name }
@@ -192,5 +207,6 @@ class SettingsRepository(private val context: Context) {
         private const val KEY_CHAT_MODE = "chatTranslationMode"
         private const val KEY_CHAT_PILL_X = "chatPillPosX"
         private const val KEY_CHAT_PILL_Y = "chatPillPosY"
+        private const val KEY_LIQUID_GLASS_ENABLED = "isLiquidGlassEnabled"
     }
 }

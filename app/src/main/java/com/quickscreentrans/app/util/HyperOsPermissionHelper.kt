@@ -116,7 +116,7 @@ object HyperOsPermissionHelper {
                 )
             )
             putExtra("package_name", context.packageName)
-            putExtra("package_label", "QuickScreenTrans")
+            putExtra("package_label", "SestoTrans")
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         if (startSafely(context, miuiBattery)) return

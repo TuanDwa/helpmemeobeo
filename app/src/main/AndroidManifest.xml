@@ -44,7 +44,7 @@
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Giữ dịch vụ dịch màn hình nổi hoạt động ổn định theo yêu cầu người dùng" />
+                android:value="Giữ dịch vụ dịch màn hình nổi SestoTrans hoạt động ổn định theo yêu cầu người dùng" />
         </service>
 
         <!-- Dịch vụ Trợ năng dùng takeScreenshot API trên Android 11+ (không cần MediaProjection) -->

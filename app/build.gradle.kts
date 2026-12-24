@@ -12,8 +12,8 @@ android {
         applicationId = "com.quickscreentrans.app"
         minSdk = 30
         targetSdk = 35
-        versionCode = 20
-        versionName = "3.4.0"
+        versionCode = 21
+        versionName = "3.5.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

@@ -10,8 +10,8 @@ enum class ChatLangPair(
     val langA: String,
     val langB: String
 ) {
-    VI_ZH("Việt⇄ZH", "vi", "zh"),
-    VI_EN("Việt⇄EN", "vi", "en"),
+    VI_ZH("VN⇄ZH", "vi", "zh"),
+    VI_EN("VN⇄EN", "vi", "en"),
     ZH_EN("ZH⇄EN", "zh", "en");
 
     fun next(): ChatLangPair {
@@ -62,5 +62,6 @@ data class AppSettings(
     val captureDelayMs: Long = 1000L,
     val chatTranslatorEnabled: Boolean = false,
     val chatContextEnabled: Boolean = true,
-    val chatLangPair: ChatLangPair = ChatLangPair.VI_ZH
+    val chatLangPair: ChatLangPair = ChatLangPair.VI_ZH,
+    val liquidGlassEnabled: Boolean = true
 )

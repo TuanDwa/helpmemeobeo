@@ -89,7 +89,7 @@ class GeminiTranslationProvider {
         val trimmedKey = apiKey.trim()
         if (trimmedKey.isEmpty()) {
             return@withContext Result.failure(
-                IllegalStateException("Chưa nhập Gemini API Key. Hãy mở app QuickScreenTrans để nhập và lưu key.")
+                IllegalStateException("Chưa nhập Gemini API Key. Hãy mở app SestoTrans để nhập và lưu key.")
             )
         }
 
@@ -180,7 +180,7 @@ class GeminiTranslationProvider {
         val trimmedKey = apiKey.trim()
         if (trimmedKey.isEmpty()) {
             return@withContext Result.failure(
-                IllegalStateException("Chưa nhập Gemini API Key. Hãy mở app QuickScreenTrans để nhập và lưu key.")
+                IllegalStateException("Chưa nhập Gemini API Key. Hãy mở app SestoTrans để nhập và lưu key.")
             )
         }
 
@@ -293,7 +293,7 @@ class GeminiTranslationProvider {
         val trimmedKey = apiKey.trim()
         if (trimmedKey.isEmpty()) {
             return@withContext Result.failure(
-                IllegalStateException("Chưa nhập Gemini API Key. Hãy mở ứng dụng QuickScreenTrans để nhập và lưu key.")
+                IllegalStateException("Chưa nhập Gemini API Key. Hãy mở ứng dụng SestoTrans để nhập và lưu key.")
             )
         }
 

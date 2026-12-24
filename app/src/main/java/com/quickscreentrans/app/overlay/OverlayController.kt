@@ -59,9 +59,11 @@ class OverlayController(
     private val appContext: Context,
     initialSourceLang: String = "zh",
     initialAutoScroll: Boolean = true,
+    initialLiquidGlass: Boolean = true,
     private val onSwitchMode: (TranslationMode) -> Unit,
     private val onToggleLangPair: (String) -> Unit,
     private val onToggleAutoScroll: (Boolean) -> Unit,
+    private val onCopyModeChanged: (Boolean) -> Unit,
     private val onStopPause: () -> Unit,
     private val onDismissed: () -> Unit,
     private val onPassThroughGesture: (Float, Float, Float, Float, Long) -> Unit
@@ -73,10 +75,17 @@ class OverlayController(
     private val touchSlop = ViewConfiguration.get(appContext).scaledTouchSlop
 
     private var boxesRoot: FrameLayout? = null
+    private var boxesLayoutParams: WindowManager.LayoutParams? = null
     private var pillRoot: View? = null
     private var pillLayoutParams: WindowManager.LayoutParams? = null
     private var pillHiddenForScreenshot: Boolean = false
     private val boxViews = mutableListOf<View>()
+
+    private var liquidGlassEnabled: Boolean = initialLiquidGlass
+    private var isCopyMode: Boolean = false
+    private var copyPopupView: View? = null
+    private var highlightedBoxView: AutoFitBoxView? = null
+    private var lastResultStatusText: String = "Sẵn sàng"
 
     private enum class PillDockState { TOP_CENTER, DOCK_RIGHT, DOCK_LEFT }
 
@@ -130,9 +139,23 @@ class OverlayController(
         }
     }
 
+    fun setLiquidGlassEnabled(enabled: Boolean) {
+        mainHandler.post {
+            liquidGlassEnabled = enabled
+            expandedPillContainer?.setLiquidGlassEnabled(enabled)
+            compactIslandContainer?.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(999f)
+                setColor(Color.parseColor(if (enabled) "#C8141418" else "#A6000000"))
+                setStroke(dp(1), Color.parseColor(if (enabled) "#45FFFFFF" else "#38FFFFFF"))
+            }
+        }
+    }
+
     fun showIdlePill(mode: TranslationMode, statusMessage: String) {
         mainHandler.post {
             if (!Settings.canDrawOverlays(appContext)) return@post
+            exitCopyModeInternal(notifyCallback = true, resumeStatus = false)
             currentMode = mode
             ensurePillAttached()
             pillRoot?.visibility = View.VISIBLE
@@ -144,9 +167,9 @@ class OverlayController(
             updateAutoScrollVisuals(autoScrollEnabled)
             loadingSpinner?.visibility = View.GONE
             errorBanner?.visibility = View.GONE
+            lastResultStatusText = statusMessage
             statusBadge?.text = statusMessage
-            copyBtn?.isEnabled = false
-            copyBtn?.alpha = 0.45f
+            updateCopyButtonVisuals()
         }
     }
 
@@ -161,6 +184,7 @@ class OverlayController(
                 return@post
             }
 
+            exitCopyModeInternal(notifyCallback = true, resumeStatus = false)
             currentMode = mode
             isPausedUi = false
             ensurePillAttached()
@@ -200,13 +224,17 @@ class OverlayController(
 
             val timeSec = String.format("%.1fs", result.elapsedMs / 1000.0)
             if (result.isError) {
-                statusBadge?.text = "Lỗi dịch"
+                lastResultStatusText = "Lỗi dịch"
+                statusBadge?.text = lastResultStatusText
                 errorBanner?.text = result.translatedText
                 errorBanner?.visibility = View.VISIBLE
                 removeBoxViewsInternal()
             } else {
                 val modeTag = if (result.mode == TranslationMode.DEEP_GEMINI) "AI" else "Nhanh"
-                statusBadge?.text = "$modeTag • $timeSec"
+                lastResultStatusText = "$modeTag • $timeSec"
+                if (!isCopyMode) {
+                    statusBadge?.text = lastResultStatusText
+                }
                 errorBanner?.visibility = View.GONE
                 attachBoxViewsInternal(
                     blocks = result.blocks,
@@ -224,9 +252,7 @@ class OverlayController(
                 ).show()
             }
 
-            val canCopy = lastTranslatedText.isNotBlank()
-            copyBtn?.isEnabled = canCopy
-            copyBtn?.alpha = if (canCopy) 1f else 0.45f
+            updateCopyButtonVisuals()
         }
     }
 
@@ -298,6 +324,7 @@ class OverlayController(
     }
 
     fun updatePillBackdrop(fullScreenshot: Bitmap?) {
+        if (!liquidGlassEnabled) return
         if (fullScreenshot == null || fullScreenshot.isRecycled) return
         val strip = runCatching {
             val bounds = windowManager.currentWindowMetrics.bounds
@@ -331,6 +358,7 @@ class OverlayController(
 
     fun dismiss() {
         mainHandler.post {
+            exitCopyModeInternal(notifyCallback = true, resumeStatus = false)
             removeBoxViewsInternal()
             slideXAnim?.cancel()
             slideScaleAnim?.cancel()
@@ -361,6 +389,7 @@ class OverlayController(
             if (boxesLayer != null) {
                 safeRemoveView(boxesLayer)
                 boxesRoot = null
+                boxesLayoutParams = null
             }
             pillHiddenForScreenshot = false
             expandedPillContainer = null
@@ -436,6 +465,7 @@ class OverlayController(
             runCatching {
                 windowManager.addView(layer, layerParams)
                 boxesRoot = layer
+                boxesLayoutParams = layerParams
             }.onFailure { err ->
                 Log.e(TAG, "Lỗi addView boxesRoot", err)
             }
@@ -451,7 +481,11 @@ class OverlayController(
         }
 
         // === 1. Trạng thái KÉO DÀI (2-row Liquid Glass Dynamic Island — 0 cắt chữ) ===
-        val expandedGlass = LiquidGlassFrameLayout(appContext, radiusDp = 24f).apply {
+        val expandedGlass = LiquidGlassFrameLayout(
+            context = appContext,
+            radiusDp = 24f,
+            initialLiquidGlass = liquidGlassEnabled
+        ).apply {
             elevation = dpF(16f)
         }
 
@@ -471,6 +505,7 @@ class OverlayController(
             bgHex = "#24FFFFFF",
             textHex = "#F4F4F5"
         ) {
+            exitCopyModeInternal(notifyCallback = true, resumeStatus = false)
             dockState = PillDockState.DOCK_RIGHT
             updateIslandVisibility()
             applyDockPositionInternal()
@@ -521,13 +556,15 @@ class OverlayController(
             bgHex = "#2AFB7185",
             textHex = "#FDA4AF"
         ) {
+            exitCopyModeInternal(notifyCallback = true, resumeStatus = false)
             isPausedUi = true
             autoScrollEnabled = false
             updateAutoScrollVisuals(false)
             updateDockButtonsVisuals()
             loadingSpinner?.visibility = View.GONE
             removeBoxViewsInternal()
-            statusBadge?.text = "Đã tạm dừng"
+            lastResultStatusText = "Đã tạm dừng"
+            statusBadge?.text = lastResultStatusText
             errorBanner?.visibility = View.GONE
             onStopPause()
             Toast.makeText(appContext, "Đã tạm dừng dịch", Toast.LENGTH_SHORT).show()
@@ -538,8 +575,18 @@ class OverlayController(
             bgHex = "#2EFFFFFF",
             textHex = "#FFFFFF"
         ) {
-            if (lastTranslatedText.isNotBlank()) {
-                copyToClipboard("QuickScreenTrans", lastTranslatedText, "Đã copy toàn bộ bản dịch")
+            if (isCopyMode) {
+                exitCopyModeInternal(notifyCallback = true, resumeStatus = true)
+            } else {
+                if (boxViews.isEmpty()) {
+                    Toast.makeText(
+                        appContext,
+                        "Chưa có ô chữ dịch trên màn hình",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                } else {
+                    enterCopyModeInternal()
+                }
             }
         }
 
@@ -695,14 +742,14 @@ class OverlayController(
             FrameLayout.LayoutParams(dp(86), dp(24), Gravity.START or Gravity.CENTER_VERTICAL)
         )
 
-        btnLangZh = createLangTab("Trung → Việt") {
+        btnLangZh = createLangTab("ZH → VN") {
             if (currentSourceLang != "zh") {
                 currentSourceLang = "zh"
                 updateLangPairVisuals(animate = true)
                 onToggleLangPair("zh")
             }
         }
-        btnLangEn = createLangTab("Anh → Việt") {
+        btnLangEn = createLangTab("EN → VN") {
             if (currentSourceLang != "en") {
                 currentSourceLang = "en"
                 updateLangPairVisuals(animate = true)
@@ -714,8 +761,8 @@ class OverlayController(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        langTabsRow.addView(btnLangZh, LinearLayout.LayoutParams(0, dp(26), 1.08f))
-        langTabsRow.addView(btnLangEn, LinearLayout.LayoutParams(0, dp(26), 0.92f))
+        langTabsRow.addView(btnLangZh, LinearLayout.LayoutParams(0, dp(26), 1.0f))
+        langTabsRow.addView(btnLangEn, LinearLayout.LayoutParams(0, dp(26), 1.0f))
         langSegment.addView(
             langTabsRow,
             FrameLayout.LayoutParams(
@@ -763,14 +810,14 @@ class OverlayController(
 
         row2.addView(
             langSegment,
-            LinearLayout.LayoutParams(0, dp(26), 1.85f)
+            LinearLayout.LayoutParams(0, dp(26), 1.35f)
         )
         row2.addView(
             statusGroup,
             LinearLayout.LayoutParams(
                 0,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                1.0f
+                1.15f
             ).apply { marginStart = dp(6) }
         )
 
@@ -828,8 +875,8 @@ class OverlayController(
             background = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
                 cornerRadius = dpF(999f)
-                setColor(Color.parseColor("#C8141418"))
-                setStroke(dp(1), Color.parseColor("#45FFFFFF"))
+                setColor(Color.parseColor(if (liquidGlassEnabled) "#C8141418" else "#A6000000"))
+                setStroke(dp(1), Color.parseColor(if (liquidGlassEnabled) "#45FFFFFF" else "#38FFFFFF"))
             }
         }
 
@@ -843,6 +890,7 @@ class OverlayController(
             dismiss()
         }
         val miniPauseBtn = createMiniDockIcon("⏸", "#383B82F6", "#FFFFFF", 12.5f) {
+            exitCopyModeInternal(notifyCallback = true, resumeStatus = false)
             if (isPausedUi) {
                 isPausedUi = false
                 updateDockButtonsVisuals()
@@ -853,7 +901,8 @@ class OverlayController(
                 updateAutoScrollVisuals(false)
                 updateDockButtonsVisuals()
                 removeBoxViewsInternal()
-                statusBadge?.text = "Đã tạm dừng"
+                lastResultStatusText = "Đã tạm dừng"
+                statusBadge?.text = lastResultStatusText
                 onStopPause()
                 Toast.makeText(appContext, "Đã tạm dừng dịch", Toast.LENGTH_SHORT).show()
             }
@@ -978,8 +1027,221 @@ class OverlayController(
         }
     }
 
+    private fun enterCopyModeInternal() {
+        val root = boxesRoot ?: return
+        val lp = boxesLayoutParams ?: return
+        if (boxViews.isEmpty()) return
+
+        isCopyMode = true
+        lp.flags = lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
+        runCatching {
+            if (root.isAttachedToWindow || root.parent != null) {
+                windowManager.updateViewLayout(root, lp)
+            }
+        }.onFailure { err ->
+            Log.e(TAG, "Lỗi gỡ FLAG_NOT_TOUCHABLE khi bật CopyMode", err)
+        }
+        root.setOnTouchListener { _, ev ->
+            if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+                dismissCopyPopupInternal()
+            }
+            isCopyMode
+        }
+        updateCopyButtonVisuals()
+        statusBadge?.text = "Giữ 0.5s ô chữ để Copy"
+        onCopyModeChanged(true)
+        Log.i(TAG, "CopyMode ON -> boxes touchable, OCR frozen")
+    }
+
+    private fun exitCopyModeInternal(notifyCallback: Boolean, resumeStatus: Boolean) {
+        val wasCopy = isCopyMode
+        dismissCopyPopupInternal()
+        isCopyMode = false
+        val root = boxesRoot
+        val lp = boxesLayoutParams
+        if (root != null && lp != null) {
+            root.setOnTouchListener(null)
+            if ((lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE) == 0) {
+                lp.flags = lp.flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+                runCatching {
+                    if (root.isAttachedToWindow || root.parent != null) {
+                        windowManager.updateViewLayout(root, lp)
+                    }
+                }.onFailure { err ->
+                    Log.e(TAG, "Lỗi khôi phục FLAG_NOT_TOUCHABLE khi thoát CopyMode", err)
+                }
+                Log.i(TAG, "CopyMode OFF -> FLAG_NOT_TOUCHABLE restored")
+            }
+        }
+        updateCopyButtonVisuals()
+        if (resumeStatus) {
+            statusBadge?.text = lastResultStatusText
+        }
+        if (wasCopy && notifyCallback) {
+            onCopyModeChanged(false)
+        }
+    }
+
+    private fun updateCopyButtonVisuals() {
+        val btn = copyBtn ?: return
+        if (isCopyMode) {
+            btn.text = "Xong"
+            btn.setTextColor(Color.parseColor("#ECFEFF"))
+            btn.background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(999f)
+                setColor(Color.parseColor("#4022D3EE"))
+                setStroke(dp(1), Color.parseColor("#22D3EE"))
+            }
+            btn.isEnabled = true
+            btn.alpha = 1f
+        } else {
+            val hasAny = boxViews.isNotEmpty()
+            btn.text = "Copy"
+            btn.setTextColor(Color.parseColor("#FFFFFF"))
+            btn.background = roundedBg("#2EFFFFFF", 999f)
+            btn.isEnabled = hasAny
+            btn.alpha = if (hasAny) 1f else 0.45f
+        }
+    }
+
+    private fun dismissCopyPopupInternal() {
+        highlightedBoxView?.setCopyHighlighted(false)
+        highlightedBoxView = null
+        val popup = copyPopupView ?: return
+        copyPopupView = null
+        runCatching {
+            boxesRoot?.removeView(popup)
+        }
+    }
+
+    private fun showCopyMiniPopupInternal(
+        anchorBox: PlannedBox,
+        origText: String,
+        transText: String,
+        offsetX: Float,
+        offsetY: Float
+    ) {
+        val root = boxesRoot ?: return
+        dismissCopyPopupInternal()
+
+        val popup = LinearLayout(appContext).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(5), dp(4), dp(5), dp(4))
+            elevation = dpF(20f)
+            translationZ = dpF(20f)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(999f)
+                setColor(Color.parseColor("#F214151A"))
+                setStroke(dp(1), Color.parseColor("#5522D3EE"))
+            }
+        }
+
+        val btnCopyOrig = TextView(appContext).apply {
+            text = "Copy Gốc"
+            isSingleLine = true
+            maxLines = 1
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#F8FAFC"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(999f)
+                setColor(Color.parseColor("#26FFFFFF"))
+                setStroke(dp(1), Color.parseColor("#45FFFFFF"))
+            }
+            attachSpringPress(this)
+            setOnClickListener {
+                copyToClipboard("SestoTrans-Orig", origText, "Đã copy bản gốc")
+                dismissCopyPopupInternal()
+            }
+        }
+
+        val btnCopyTrans = TextView(appContext).apply {
+            text = "Copy Dịch"
+            isSingleLine = true
+            maxLines = 1
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#67E8F9"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTypeface(typeface, Typeface.BOLD)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dpF(999f)
+                setColor(Color.parseColor("#3322D3EE"))
+                setStroke(dp(1), Color.parseColor("#8022D3EE"))
+            }
+            attachSpringPress(this)
+            setOnClickListener {
+                copyToClipboard("SestoTrans-Trans", transText, "Đã copy bản dịch")
+                dismissCopyPopupInternal()
+            }
+        }
+
+        popup.addView(
+            btnCopyOrig,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = dp(5) }
+        )
+        popup.addView(
+            btnCopyTrans,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        )
+
+        val spec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        popup.measure(spec, spec)
+        val popupW = popup.measuredWidth.coerceAtLeast(dp(150))
+        val popupH = popup.measuredHeight.coerceAtLeast(dp(36))
+
+        val bounds = windowManager.currentWindowMetrics.bounds
+        val screenW = bounds.width()
+        val screenH = bounds.height()
+        val edgePad = dp(8).toFloat()
+
+        val desiredX = ((anchorBox.left + anchorBox.right) * 0.5f) - popupW * 0.5f
+        val popupX = desiredX.coerceIn(edgePad, max(edgePad, (screenW - popupW - edgePad)))
+
+        val minPopupY = getTopExclusionPx().toFloat() + dp(4)
+        val aboveY = anchorBox.top - popupH - dp(6)
+        val belowY = min((screenH - popupH - dp(16)).toFloat(), anchorBox.bottom + dp(6))
+        val popupY = if (aboveY >= minPopupY) aboveY else max(minPopupY, belowY)
+
+        val lp = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            leftMargin = (popupX - offsetX).toInt()
+            topMargin = (popupY - offsetY).toInt()
+        }
+
+        popup.alpha = 0f
+        popup.scaleX = 0.90f
+        popup.scaleY = 0.90f
+        root.addView(popup, lp)
+        copyPopupView = popup
+        popup.animate()
+            .alpha(1f)
+            .scaleX(1f)
+            .scaleY(1f)
+            .setDuration(110L)
+            .setInterpolator(OvershootInterpolator(1.3f))
+            .start()
+    }
+
     private data class PlannedBox(
         val text: String,
+        val originalText: String,
         val origLeft: Float,
         val origTop: Float,
         val origRight: Float,
@@ -1054,6 +1316,7 @@ class OverlayController(
         // Lọc và sắp xếp trên xuống dưới, trái sang phải (cho phép chữ phía sau thanh nổi được dịch!)
         data class RawRect(
             val text: String,
+            val originalText: String,
             val left: Float,
             val top: Float,
             val right: Float,
@@ -1064,6 +1327,7 @@ class OverlayController(
         val candidates = blocks.mapNotNull { block ->
             val cleanText = block.translatedText.replace(Regex("\\s*\\n+\\s*"), " ").trim()
             if (cleanText.isEmpty()) return@mapNotNull null
+            val cleanOrig = block.originalText.replace(Regex("\\s*\\n+\\s*"), " ").trim().ifEmpty { cleanText }
 
             val origTop = block.boundingBox.top * scaleY
             val origBottom = block.boundingBox.bottom * scaleY
@@ -1081,7 +1345,7 @@ class OverlayController(
             val top = origTop.coerceIn(minTop, max(minTop, maxBottomPx - minBoxH))
             val bottom = origBottom.coerceIn(top + minBoxH * 0.5f, maxBottomPx)
 
-            RawRect(cleanText, left, top, right, bottom, block.isDarkBackground)
+            RawRect(cleanText, cleanOrig, left, top, right, bottom, block.isDarkBackground)
         }.sortedWith(compareBy<RawRect> { it.top }.thenBy { it.left })
 
         val planned = mutableListOf<PlannedBox>()
@@ -1209,6 +1473,7 @@ class OverlayController(
             planned.add(
                 PlannedBox(
                     text = c.text,
+                    originalText = c.originalText,
                     origLeft = c.left,
                     origTop = c.top,
                     origRight = c.right,
@@ -1242,6 +1507,7 @@ class OverlayController(
         }
 
         root.visibility = View.VISIBLE
+        dismissCopyPopupInternal()
         for (box in planned) {
             val boxW = max(minBoxW.toInt(), (box.right - box.left).toInt())
             val boxH = max(minBoxH.toInt(), (box.bottom - box.top).toInt())
@@ -1257,6 +1523,69 @@ class OverlayController(
                 padH = boxPadH,
                 padV = boxPadV
             )
+
+            // Chỉ hoạt động khi đang ở chế độ Copy (FLAG_NOT_TOUCHABLE đã được gỡ).
+            // Chạm nhẹ không copy nhầm; nhấn giữ đủ 500ms mới rung và mở mini popup [Copy Gốc | Copy Dịch].
+            var downRawX = 0f
+            var downRawY = 0f
+            var longPressFired = false
+            val longPressRunnable = Runnable {
+                try {
+                    if (isCopyMode && boxView.isAttachedToWindow) {
+                        longPressFired = true
+                        runCatching {
+                            boxView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        }
+                        dismissCopyPopupInternal()
+                        highlightedBoxView = boxView
+                        boxView.setCopyHighlighted(true)
+                        showCopyMiniPopupInternal(
+                            anchorBox = box,
+                            origText = box.originalText,
+                            transText = box.text,
+                            offsetX = offsetX,
+                            offsetY = offsetY
+                        )
+                    }
+                } catch (err: Throwable) {
+                    Log.e(TAG, "Lỗi longPressRunnable CopyMode", err)
+                }
+            }
+            boxView.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) = Unit
+                override fun onViewDetachedFromWindow(v: View) {
+                    mainHandler.removeCallbacks(longPressRunnable)
+                }
+            })
+            boxView.setOnTouchListener { _, event ->
+                if (!isCopyMode) return@setOnTouchListener false
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        dismissCopyPopupInternal()
+                        downRawX = event.rawX
+                        downRawY = event.rawY
+                        longPressFired = false
+                        mainHandler.removeCallbacks(longPressRunnable)
+                        mainHandler.postDelayed(longPressRunnable, LONG_PRESS_COPY_MS)
+                        true
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dist = kotlin.math.hypot(
+                            (event.rawX - downRawX).toDouble(),
+                            (event.rawY - downRawY).toDouble()
+                        )
+                        if (dist > touchSlop) {
+                            mainHandler.removeCallbacks(longPressRunnable)
+                        }
+                        true
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        mainHandler.removeCallbacks(longPressRunnable)
+                        true
+                    }
+                    else -> false
+                }
+            }
 
             val lp = FrameLayout.LayoutParams(boxW, boxH).apply {
                 gravity = Gravity.TOP or Gravity.START
@@ -1280,9 +1609,11 @@ class OverlayController(
     }
 
     private fun removeBoxViewsInternal() {
+        exitCopyModeInternal(notifyCallback = true, resumeStatus = false)
         boxesRoot?.removeAllViews()
         boxViews.clear()
         lastRenderedSignature = ""
+        updateCopyButtonVisuals()
     }
 
     private fun safeRemoveView(view: View) {
@@ -1591,7 +1922,7 @@ class OverlayController(
                     Toast.makeText(appContext, "Không thể truy cập Clipboard.", Toast.LENGTH_SHORT).show()
                     return@Runnable
                 }
-                val clip = ClipData.newPlainText(label.ifBlank { "QuickScreenTrans" }, safeText)
+                val clip = ClipData.newPlainText(label.ifBlank { "SestoTrans" }, safeText)
                 cm.setPrimaryClip(clip)
                 Toast.makeText(appContext, toastMsg, Toast.LENGTH_SHORT).show()
             } catch (err: Throwable) {
@@ -1820,6 +2151,19 @@ private class AutoFitBoxView(
         color = if (isDarkBackground) Color.parseColor("#6638BDF8") else Color.parseColor("#380F172A")
         style = Paint.Style.STROKE
         strokeWidth = dpF(0.8f)
+    }
+    private val defaultBorderColor = borderPaint.color
+    private val defaultStrokeWidth = dpF(0.8f)
+
+    fun setCopyHighlighted(highlighted: Boolean) {
+        if (highlighted) {
+            borderPaint.color = Color.parseColor("#22D3EE")
+            borderPaint.strokeWidth = dpF(1.8f)
+        } else {
+            borderPaint.color = defaultBorderColor
+            borderPaint.strokeWidth = defaultStrokeWidth
+        }
+        invalidate()
     }
     private val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
         color = if (isDarkBackground) Color.parseColor("#F8FAFC") else Color.parseColor("#0F172A")
